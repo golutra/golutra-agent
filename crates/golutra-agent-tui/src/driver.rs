@@ -504,20 +504,11 @@ impl TuiDriver {
             }
             DriverRequest::InputSlash { text } => {
                 validate_input(&text)?;
-                if !text.trim_start().starts_with('/') {
-                    return Ok(DriverResponse::Error {
-                        code: "invalid_slash_command".to_owned(),
-                        message: "input_slash requires text beginning with a slash".to_owned(),
-                    });
-                }
-                ensure_slash_input_is_valid(&text)?;
+                let command = parse_driver_slash_command(&text)?;
                 ensure_session_binding_is_immutable(&text)?;
                 ensure_task_binding_allows_slash(self.app.task_id, &text)?;
-                self.app.take_last_control_ack();
-                let SlashInput::Command(command) = parse_slash_input(&text) else {
-                    unreachable!("validated slash input must be a command");
-                };
                 ensure_modal_allows_slash(&self.app, &command)?;
+                self.app.take_last_control_ack();
                 self.app
                     .execute_slash_command(self.controller.transport(), command)
                     .await?;
@@ -1187,6 +1178,22 @@ fn ensure_slash_input_is_valid(text: &str) -> miette::Result<()> {
         return Err(miette::miette!("invalid_slash_command: {error}"));
     }
     Ok(())
+}
+
+fn parse_driver_slash_command(text: &str) -> miette::Result<SlashCommand> {
+    // input_slash 协议只接受合法的 slash 命令；以 `/` 开头的绝对路径等提示词必须明确返回错误，避免落入不可达分支。
+    if !text.trim_start().starts_with('/') {
+        return Err(miette::miette!(
+            "invalid_slash_command: input_slash requires text beginning with a slash"
+        ));
+    }
+    match parse_slash_input(text) {
+        SlashInput::Command(command) => Ok(command),
+        SlashInput::Error(error) => Err(miette::miette!("invalid_slash_command: {error}")),
+        SlashInput::Prompt(_) | SlashInput::Empty => Err(miette::miette!(
+            "invalid_slash_command: input_slash requires a slash command, not prompt text"
+        )),
+    }
 }
 
 fn ensure_modal_allows_slash(app: &TuiApp, command: &SlashCommand) -> miette::Result<()> {
