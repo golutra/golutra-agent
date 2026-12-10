@@ -570,9 +570,30 @@ fn driver_binding_preflight_rejects_mutating_mouse_activations() {
 #[test]
 fn slash_validation_rejects_malformed_commands() {
     assert!(ensure_slash_input_is_valid("/status").is_ok());
+    assert!(ensure_slash_input_is_valid("/tmp/build.log").is_ok());
     let error = ensure_slash_input_is_valid("/does-not-exist")
         .expect_err("unknown slash command must be rejected");
     assert_eq!(driver_error_code(&error), "invalid_slash_command");
+
+    assert_eq!(
+        parse_driver_slash_command("/status").expect("valid slash command"),
+        SlashCommand::Status
+    );
+    for invalid in [
+        "hello",
+        "/",
+        "/tmp/build.log",
+        "/fix_issue",
+        "/does-not-exist",
+    ] {
+        let error = parse_driver_slash_command(invalid)
+            .expect_err("non-command input must be rejected by input_slash");
+        assert_eq!(
+            driver_error_code(&error),
+            "invalid_slash_command",
+            "{invalid}"
+        );
+    }
 
     let mut app = test_app(None, None);
     app.input.set_text("/f");

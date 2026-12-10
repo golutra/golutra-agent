@@ -1504,6 +1504,7 @@ mod tests {
             "/fix_issue",
             "/--",
             "//server/share/notes.md",
+            "/help/",
             with_note.as_str(),
         ] {
             assert_eq!(
@@ -1513,6 +1514,12 @@ mod tests {
             );
             assert!(slash_command_candidates(input).is_empty(), "{input}");
         }
+        assert_eq!(parse_slash_input("/"), SlashInput::Prompt("/".to_owned()));
+        assert!(!slash_command_candidates("/").is_empty());
+        assert_eq!(
+            parse_slash_input("/?"),
+            SlashInput::Command(SlashCommand::Help)
+        );
         assert_eq!(
             parse_slash_input("/help"),
             SlashInput::Command(SlashCommand::Help)

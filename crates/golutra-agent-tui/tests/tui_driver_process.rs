@@ -839,6 +839,22 @@ async fn inspect_and_stdio_driver_execute_real_offscreen_tui() {
         driver.receive("invalid-slash").await["code"],
         "invalid_slash_command"
     );
+    for (request_id, text) in [
+        ("path-as-input-slash", "/tmp/build.log"),
+        ("root-as-input-slash", "/"),
+    ] {
+        driver
+            .send(json!({
+                "request_id": request_id,
+                "type": "input_slash",
+                "text": text
+            }))
+            .await;
+        assert_eq!(
+            driver.receive(request_id).await["code"],
+            "invalid_slash_command"
+        );
+    }
     driver
         .send(json!({
             "request_id": "invalid-slash-paste",
@@ -872,6 +888,31 @@ async fn inspect_and_stdio_driver_execute_real_offscreen_tui() {
         driver.receive("invalid-slash-clear").await["type"],
         "accepted"
     );
+
+    driver
+        .send(json!({
+            "request_id": "path-prompt-paste",
+            "type": "input_paste",
+            "text": "/Users/monkeyz/Downloads/往来账供应商信息维护和短信发送功能开发需求"
+        }))
+        .await;
+    assert_eq!(
+        driver.receive("path-prompt-paste").await["type"],
+        "accepted"
+    );
+    driver
+        .send(json!({
+            "request_id": "path-prompt-enter",
+            "type": "input_key",
+            "key": "enter"
+        }))
+        .await;
+    assert_eq!(
+        driver.receive("path-prompt-enter").await["type"],
+        "accepted"
+    );
+    let path_turn = wait_for(&mut driver, "path-prompt-terminal", "task_terminal").await;
+    assert_eq!(path_turn["state"]["status"], "completed");
 
     driver
         .send(json!({
