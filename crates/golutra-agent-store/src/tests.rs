@@ -30,6 +30,29 @@ fn sqlite_path_urls_preserve_windows_prefixes_and_literal_url_characters() {
     }
 }
 
+#[test]
+fn property_sqlite_filename_round_trip_does_not_parse_options() {
+    for root in ["/tmp", r"\\?\C:\Users", r"\\?\UNC\server\share"] {
+        for a in ["a b", "%2F", "#", "中文", "?", "+", ":memory:"] {
+            for b in ["?mode=ro", "%00", "&cache=shared", "📁", "db"] {
+                let file = Path::new(root)
+                    .join(format!("{a}{b}"))
+                    .join("runtime.sqlite");
+                let url = sqlite_url_for_path(&file);
+                assert!(!is_in_memory_database_url(&url));
+                assert_eq!(
+                    SqliteConnectOptions::from_str(&url).unwrap().get_filename(),
+                    file
+                );
+                assert_eq!(
+                    artifact_root_for_database_url(&url).unwrap(),
+                    file.with_file_name("artifacts")
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn sqlite_path_urls_open_and_reopen_the_exact_file() {
     let root = tempdir().unwrap();

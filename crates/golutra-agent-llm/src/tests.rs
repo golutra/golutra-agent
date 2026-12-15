@@ -9,6 +9,61 @@ use tokio::{
 use super::*;
 
 #[test]
+fn property_capacity_flags_require_error_context_and_affirmative_values() {
+    for pair in [
+        ["at", "capacity"],
+        ["high", "demand"],
+        ["insufficient", "capacity"],
+    ] {
+        for sep in ["_", "-", " ", "."] {
+            let key = pair.join(sep).to_uppercase();
+            for value in [
+                json!(true),
+                json!(1),
+                json!("  True "),
+                json!("1"),
+                json!(false),
+                json!(0),
+                json!("no"),
+                Value::Null,
+            ] {
+                let expected = matches!(value, Value::Bool(true))
+                    || value == 1
+                    || value == "  True "
+                    || value == "1";
+                let flag = json!({(&key):value});
+                for container in ["error", "errors", "cause", "details", "metadata", "input"] {
+                    let nested = json!({(container):[flag]});
+                    assert_eq!(
+                        capacity::in_error(&nested),
+                        expected && !matches!(container, "metadata" | "input"),
+                        "{nested}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn property_cache_read_is_conserved_or_unknown() {
+    for total in [0, 1, 17, 100, u64::MAX] {
+        for cached in [None, Some(0), Some(1), Some(total), Some(u64::MAX)] {
+            for group in ["prompt_tokens_details", "input_tokens_details"] {
+                let value = json!({"input_tokens":total,(group):{"cached_tokens":cached}});
+                let usage = provider_usage_from_openai_value(value).normalize();
+                assert_eq!(usage.cache_read_tokens, cached);
+                assert_eq!(
+                    usage.input_tokens_non_cached,
+                    cached.and_then(|n| total.checked_sub(n))
+                );
+                assert_eq!(usage.cache_write_tokens, None);
+            }
+        }
+    }
+}
+
+#[test]
 fn typed_request_error_takes_precedence_over_transient_words_in_its_message() {
     let error = provider_error_from_value(
         &json!({"error": {

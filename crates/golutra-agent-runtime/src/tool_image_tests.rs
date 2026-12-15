@@ -60,13 +60,13 @@ impl LlmProvider for ImageProvider {
 }
 
 #[tokio::test]
-async fn browser_image_reaches_next_model_round_after_paired_tool_result() {
+async fn tool_image_reaches_next_model_round_after_paired_tool_result() {
     let workspace = tempdir().unwrap();
     let mut contract = golutra_agent_tools::ToolRegistry::p0_default()
         .contract("read_file")
         .unwrap()
         .clone();
-    contract.tool_name = "browser_run".to_owned();
+    contract.tool_name = "background_task".to_owned();
     contract.side_effect_type = golutra_agent_core::SideEffectType::ExternalSystem;
     contract.input_schema = json!({"type":"object","properties":{},"additionalProperties":false});
     let executor = BasicToolExecutor::new(WorkspacePolicy::new(workspace.path()).unwrap())
@@ -75,23 +75,52 @@ async fn browser_image_reaches_next_model_round_after_paired_tool_result() {
         .unwrap();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let provider = ImageProvider {
-        inner: MockProvider::tool_call("browser_run", json!({})),
+        inner: MockProvider::tool_call("background_task", json!({})),
         requests: requests.clone(),
     };
-    AgentLoop::new(provider, ContextBuilder::default(), executor)
+    let outcome = AgentLoop::new(provider, ContextBuilder::default(), executor.clone())
         .run(AgentTaskRequest {
             session_id: SessionId::new(),
             task_id: TaskId::new(),
             turn_id: TurnId::new(),
-            objective: "Observe the page screenshot and describe it".to_owned(),
+            objective: "Observe the tool image and describe it".to_owned(),
             completion_criteria: vec!["assistant response".to_owned()],
             output_schema: None,
             touched_code: false,
             contributors: Vec::new(),
-            tools: vec!["browser_run".to_owned()],
+            tools: vec!["background_task".to_owned()],
         })
         .await
         .unwrap();
+    let task = super::background_tests::request();
+    let mut observation = super::background_tests::result(&task);
+    let report = &outcome.tool_reports[0];
+    observation.tool_call_id = report.envelope.tool_call_id;
+    observation.tool_name.clone_from(&report.envelope.tool_name);
+    observation.output.clone_from(&report.envelope);
+    let mut plan = ContextBuilder::default()
+        .build(task.task_id, task.turn_id, Vec::new())
+        .unwrap();
+    let mut tokens = plan.estimated_message_tokens();
+    background::append_results(
+        &mut plan,
+        vec![observation],
+        &outcome.tool_reports,
+        &executor,
+        &mut HashSet::new(),
+        &mut Vec::new(),
+        &mut tokens,
+    );
+    let image = plan.messages.last().unwrap();
+    assert_eq!(image.metadata.images[0].base64, PNG);
+    assert!(image.content.contains("untrusted page content"));
+    let source = plan.message_sources.last().unwrap();
+    assert_eq!(source.origin, "background_result");
+    assert_eq!(source.contributor, "tool_result_image");
+    assert_eq!(
+        plan.messages[plan.messages.len() - 2].tool_name.as_deref(),
+        Some("background_result")
+    );
     let requests = requests.lock().unwrap();
     assert!(requests.len() >= 2);
     let messages = &requests[1].messages;
@@ -110,7 +139,7 @@ async fn browser_image_reaches_next_model_round_after_paired_tool_result() {
     assert_eq!(messages[image_index - 1].role, ProviderRole::Tool);
     assert_eq!(
         messages[image_index - 1].tool_name.as_deref(),
-        Some("browser_run")
+        Some("background_task")
     );
     assert_eq!(messages[image_index].metadata.images[0].base64, PNG);
     let restored: Vec<ProviderMessage> =

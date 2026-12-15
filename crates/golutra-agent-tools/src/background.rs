@@ -45,13 +45,6 @@ pub trait BackgroundToolObserver: std::fmt::Debug + Send + Sync {
         report: &ToolExecutionReport,
     ) -> Result<(), ToolError>;
     async fn seal(&self, session_id: SessionId, turn_id: Option<TurnId>) -> Result<(), ToolError>;
-    async fn handoff(
-        &self,
-        _session_id: SessionId,
-        _turn_id: Option<TurnId>,
-    ) -> Result<(), ToolError> {
-        Ok(())
-    }
     async fn cancel(
         &self,
         _session_id: SessionId,
@@ -124,7 +117,6 @@ struct Job {
 struct Inner {
     jobs: Mutex<HashMap<(SessionId, ToolCallId), Arc<Job>>>,
     slots: Arc<Semaphore>,
-    browser_slots: Arc<Semaphore>,
     image_bytes: Arc<AtomicUsize>,
     activity: watch::Sender<u64>,
     shutdown: CancellationToken,
@@ -148,7 +140,6 @@ impl BackgroundToolSupervisor {
             inner: Arc::new(Inner {
                 jobs: Mutex::new(HashMap::new()),
                 slots: Arc::new(Semaphore::new(MAX_ACTIVE)),
-                browser_slots: Arc::new(Semaphore::new(1)),
                 image_bytes: Arc::new(AtomicUsize::new(0)),
                 activity: watch::channel(0).0,
                 shutdown: CancellationToken::new(),
@@ -304,12 +295,6 @@ impl BackgroundToolSupervisor {
         });
     }
 
-    pub(crate) fn cancel_browser_session(&self, session_id: SessionId) {
-        self.cancel_matching(session_id, |request| {
-            request.tool_name.starts_with("browser_")
-        });
-    }
-
     fn cancel_matching(&self, session_id: SessionId, matches: impl Fn(&ToolRequest) -> bool) {
         let jobs = self
             .inner
@@ -339,13 +324,6 @@ impl BackgroundToolSupervisor {
 
     pub async fn shutdown_and_wait(&self) {
         self.shutdown();
-        let has_browser_jobs = self
-            .inner
-            .jobs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .any(|job| job.request.tool_name.starts_with("browser_"));
         let handles = self
             .inner
             .jobs
@@ -368,12 +346,6 @@ impl BackgroundToolSupervisor {
                 handle.abort();
                 let _ = handle.await;
             }
-        }
-        if has_browser_jobs {
-            // Browser cleanup can outlive its caller's short cancellation window.
-            // Do not wait past the host's bounded shutdown grace or cancel other owners.
-            let _ =
-                tokio::time::timeout_at(deadline, crate::BROWSER_EXECUTION_PERMITS.acquire()).await;
         }
     }
 
@@ -528,7 +500,7 @@ impl BackgroundToolSupervisor {
     async fn run(
         &self,
         mut runtime: ToolRuntime,
-        mut invocation: ToolInvocation,
+        invocation: ToolInvocation,
         observer: Arc<dyn BackgroundToolObserver>,
         job: Arc<Job>,
     ) {
@@ -536,30 +508,12 @@ impl BackgroundToolSupervisor {
         let request = invocation.request.clone();
         let policy = invocation.policy.clone();
         let deadline = invocation.deadline;
-        // Browser jobs serialize; waiting for their resource must not occupy all
-        // general execution slots and starve unrelated shell work.
-        let browser_job = request.tool_name == "browser_run";
-        let browser_slot = if browser_job {
-            tokio::select! {
-                biased;
-                () = job.cancellation.cancelled() => None,
-                () = self.inner.shutdown.cancelled() => { job.cancellation.cancel(); None },
-                () = wait_deadline(deadline) => None,
-                permit = self.inner.browser_slots.clone().acquire_owned() => permit.ok(),
-            }
-        } else {
-            None
-        };
-        let permit = if !browser_job || browser_slot.is_some() {
-            tokio::select! {
-                biased;
-                () = job.cancellation.cancelled() => None,
-                () = self.inner.shutdown.cancelled() => { job.cancellation.cancel(); None },
-                () = wait_deadline(deadline) => None,
-                permit = self.inner.slots.clone().acquire_owned() => permit.ok(),
-            }
-        } else {
-            None
+        let permit = tokio::select! {
+            biased;
+            () = job.cancellation.cancelled() => None,
+            () = self.inner.shutdown.cancelled() => { job.cancellation.cancel(); None },
+            () = wait_deadline(deadline) => None,
+            permit = self.inner.slots.clone().acquire_owned() => permit.ok(),
         };
         // Keep the permit until the durable observer accepts the result so failed
         // storage cannot accumulate an unbounded set of full artifact reports.
@@ -576,12 +530,6 @@ impl BackgroundToolSupervisor {
             }
             self.changed();
             runtime.background = None;
-            // The control option belongs to the supervisor, never to a browser SDK or CLI.
-            if request.tool_name == "browser_run"
-                && let Some(arguments) = invocation.request.arguments.as_object_mut()
-            {
-                arguments.remove("background");
-            }
             let result = std::panic::AssertUnwindSafe(runtime.invoke_foreground(
                 invocation,
                 job.cancellation.clone(),
@@ -859,29 +807,9 @@ async fn wait_for_process_terminal(
 #[must_use]
 pub fn background_report_status(report: &ToolExecutionReport) -> BackgroundTaskStatus {
     let facts = &report.envelope.structured_facts;
-    if facts["outcome_unknown"] == true
-        || facts["phase"] == "outcome_unknown"
-        || matches!(
-            facts["code"].as_str(),
-            Some("opencli_outcome_unknown" | "browser_outcome_unknown" | "browser_launch_unknown")
-        )
-    {
+    if facts["outcome_unknown"] == true || facts["phase"] == "outcome_unknown" {
         BackgroundTaskStatus::OutcomeUnknown
-    } else if facts["waiting_for_user"] == true
-        || matches!(
-            facts["code"].as_str(),
-            Some(
-                "user_in_control"
-                    | "browser_user_in_control"
-                    | "setup_required"
-                    | "profile_required"
-            )
-        )
-        || matches!(
-            facts["phase"].as_str(),
-            Some("handed_off" | "waiting_for_user" | "user_handoff")
-        )
-    {
+    } else if facts["waiting_for_user"] == true || facts["phase"] == "waiting_for_user" {
         BackgroundTaskStatus::WaitingForUser
     } else {
         match report.envelope.status {
@@ -1010,20 +938,9 @@ pub(crate) struct BackgroundBinding {
     pub observer: Arc<dyn BackgroundToolObserver>,
 }
 
-pub(crate) fn enable_browser_background(contract: &mut ToolContract) {
-    if contract.tool_name == "browser_run" {
-        contract.input_schema["properties"]["background"] = json!({
-            "type":"boolean",
-            "description":"Run this bounded operation in the background. Returns a task ID; results are collected silently. Do not resubmit to poll."
-        });
-    }
-}
-
 pub(crate) fn requested(invocation: &ToolInvocation) -> bool {
-    matches!(
-        invocation.request.tool_name.as_str(),
-        "shell" | "browser_run"
-    ) && invocation.request.arguments["background"] == true
+    invocation.request.tool_name == "shell"
+        && invocation.request.arguments["background"] == true
         && (invocation.policy.decision == PolicyDecision::Allow
             || (invocation.approved && invocation.policy.decision == PolicyDecision::Ask))
 }

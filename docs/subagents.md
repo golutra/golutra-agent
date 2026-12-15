@@ -156,7 +156,7 @@ items are refreshed so simultaneous completions remain visible.
 ## Completion delivery and cancellation
 
 Hosted child executions register with the same durable batch/inbox as background
-shell and browser work, without consuming a tool execution permit. Results are
+shell commands, without consuming a tool execution permit. Results are
 quietly stored. A running parent attaches current results to its next already
 scheduled model request. This does not request inference or emit a notification.
 New user input consumes available results first; otherwise, a sealed

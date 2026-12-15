@@ -16,9 +16,15 @@ LEGACY_ERROR = "sqlite operation failed: unknown query parameter `\\C:\\fixture`
 
 class LegacyBaselineTest(unittest.TestCase):
     def test_unicode_diagnostics_are_saved_as_utf8_and_print_on_windows_code_pages(self):
-        report = {"limited_acceptance": {"stderr": "│ 路径解析失败"}}
+        for encoding in ("ascii", "cp1252", "gbk", "utf-8"):
+            for text in ("│ 路径解析失败", "é 🧩", "line\n\t\x00"):
+                with self.subTest(encoding=encoding, text=text):
+                    self.check_console_report(encoding, text)
+
+    def check_console_report(self, encoding, text):
+        report = {"limited_acceptance": {"stderr": text}}
         console_bytes = io.BytesIO()
-        console = io.TextIOWrapper(console_bytes, encoding="cp1252")
+        console = io.TextIOWrapper(console_bytes, encoding=encoding)
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "report.json"
             arguments = ["smoke_shared_versions.py", "--baseline-cli", "legacy.exe",
@@ -27,7 +33,7 @@ class LegacyBaselineTest(unittest.TestCase):
                     patch.object(smoke, "smoke", return_value=report):
                 smoke.main()
             console.flush()
-            self.assertEqual(json.loads(console_bytes.getvalue().decode("cp1252")), report)
+            self.assertEqual(json.loads(console_bytes.getvalue().decode(encoding)), report)
             self.assertEqual(json.loads(output.read_text(encoding="utf-8")), report)
         console.close()
 

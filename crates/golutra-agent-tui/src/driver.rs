@@ -505,8 +505,7 @@ impl TuiDriver {
             DriverRequest::InputSlash { text } => {
                 validate_input(&text)?;
                 let command = parse_driver_slash_command(&text)?;
-                ensure_session_binding_is_immutable(&text)?;
-                ensure_task_binding_allows_slash(self.app.task_id, &text)?;
+                ensure_command_binding(self.app.task_id, &command)?;
                 ensure_modal_allows_slash(&self.app, &command)?;
                 self.app.take_last_control_ack();
                 self.app
@@ -539,24 +538,11 @@ impl TuiDriver {
                         .as_ref()
                         .is_none_or(|candidate| candidate.execute_on_select)
                     {
-                        let executable_input = candidate
-                            .map(|candidate| candidate.command)
-                            .unwrap_or_else(|| self.app.input.text().to_owned());
-                        ensure_slash_input_is_valid(&executable_input)?;
-                        ensure_session_binding_is_immutable(&executable_input)?;
-                        match parse_slash_input(&executable_input) {
-                            SlashInput::Prompt(_) => {
-                                ensure_task_binding_accepts_no_prompt(self.app.task_id)?;
-                            }
-                            SlashInput::Command(_) => {
-                                ensure_task_binding_allows_slash(
-                                    self.app.task_id,
-                                    &executable_input,
-                                )?;
-                            }
-                            SlashInput::Empty => {}
-                            SlashInput::Error(_) => unreachable!("validated above"),
-                        }
+                        let input = candidate.as_ref().map_or_else(
+                            || self.app.input.text(),
+                            |candidate| candidate.command.as_str(),
+                        );
+                        validate_composer_binding(self.app.task_id, input)?;
                     }
                 }
                 self.handle_key_input(key).await?;
@@ -1127,27 +1113,22 @@ fn is_quiescent_status(status: TaskStatus) -> bool {
     status == TaskStatus::Idle || is_terminal_status(status)
 }
 
-fn ensure_session_binding_is_immutable(text: &str) -> miette::Result<()> {
-    if matches!(parse_slash_input(text), SlashInput::Command(SlashCommand::Agents {action,..}) if action=="open")
-    {
-        return Err(miette::miette!(
-            "session_binding_immutable: a TUI Driver cannot switch sessions; start another Driver bound to the target session"
-        ));
-    }
-    if matches!(
-        parse_slash_input(text),
-        SlashInput::Command(
+// 两个入口共享同一份解析结果和绑定策略。会话切换错误优先于任务只读错误。
+fn ensure_command_binding(task_id: Option<TaskId>, command: &SlashCommand) -> miette::Result<()> {
+    if matches!(command, SlashCommand::Agents { action, .. } if action == "open")
+        || matches!(
+            command,
             SlashCommand::New
                 | SlashCommand::Resume { .. }
                 | SlashCommand::Fork { .. }
                 | SlashCommand::Handoff { .. }
         )
-    ) {
+    {
         return Err(miette::miette!(
             "session_binding_immutable: a TUI Driver cannot switch sessions; start another Driver bound to the target session"
         ));
     }
-    Ok(())
+    ensure_task_binding_allows_slash(task_id, command)
 }
 
 fn pending_slash_completion(app: &TuiApp) -> Option<SlashCommandCandidate> {
@@ -1173,11 +1154,13 @@ fn task_and_turn_for_scope(
     }
 }
 
-fn ensure_slash_input_is_valid(text: &str) -> miette::Result<()> {
-    if let SlashInput::Error(error) = parse_slash_input(text) {
-        return Err(miette::miette!("invalid_slash_command: {error}"));
+fn validate_composer_binding(task_id: Option<TaskId>, text: &str) -> miette::Result<()> {
+    match parse_slash_input(text) {
+        SlashInput::Prompt(_) => ensure_task_binding_accepts_no_prompt(task_id),
+        SlashInput::Command(command) => ensure_command_binding(task_id, &command),
+        SlashInput::Empty => Ok(()),
+        SlashInput::Error(error) => Err(miette::miette!("invalid_slash_command: {error}")),
     }
-    Ok(())
 }
 
 fn parse_driver_slash_command(text: &str) -> miette::Result<SlashCommand> {
@@ -1236,15 +1219,15 @@ fn ensure_task_binding_accepts_no_control(
     Ok(())
 }
 
-fn ensure_task_binding_allows_slash(task_id: Option<TaskId>, text: &str) -> miette::Result<()> {
+fn ensure_task_binding_allows_slash(
+    task_id: Option<TaskId>,
+    command: &SlashCommand,
+) -> miette::Result<()> {
     let Some(task_id) = task_id else {
         return Ok(());
     };
-    let SlashInput::Command(command) = parse_slash_input(text) else {
-        return Ok(());
-    };
     let read_only = matches!(
-        &command,
+        command,
         SlashCommand::Help
             | SlashCommand::WhatsNew
             | SlashCommand::Export
@@ -1260,7 +1243,7 @@ fn ensure_task_binding_allows_slash(task_id: Option<TaskId>, text: &str) -> miet
             | SlashCommand::Auth(SlashAuthCommand::Status | SlashAuthCommand::Protocols)
     );
     if read_only
-        || matches!(&command, SlashCommand::Agents {action,..} if matches!(action.as_str(),"list"|"page"|"show"))
+        || matches!(command, SlashCommand::Agents {action,..} if matches!(action.as_str(),"list"|"page"|"show"))
     {
         return Ok(());
     }

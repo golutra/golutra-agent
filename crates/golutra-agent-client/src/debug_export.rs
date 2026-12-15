@@ -19,6 +19,7 @@ use golutra_agent_tools::redact_sensitive_text;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::export_fs::{create_private_dir, export_io, sync_directory, sync_tree};
 use super::{
     ClientError, ConversationEntry, ConversationRole, ObservedSession, RuntimeObservationCollector,
     RuntimeObservationSnapshot, RuntimeTransport, TaskTraceClient, redact_provider_json,
@@ -243,7 +244,7 @@ impl<'a> DebugExportCoordinator<'a> {
         };
         let manifest_bytes = redacted_json_bytes(&manifest, true)?;
         write_bytes(&staging.join("manifest.json"), &manifest_bytes)?;
-        sync_export_tree(staging)?;
+        sync_tree(staging)?;
 
         if fs::symlink_metadata(&destination).is_ok() {
             return Err(ClientError::Io(format!(
@@ -586,17 +587,6 @@ fn validate_export_destination(destination: &Path) -> Result<PathBuf, ClientErro
     }
 }
 
-fn create_private_dir(path: &Path) -> Result<(), ClientError> {
-    fs::create_dir_all(path).map_err(|error| export_io(path, error))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-            .map_err(|error| export_io(path, error))?;
-    }
-    Ok(())
-}
-
 fn write_json<T: Serialize>(path: &Path, value: &T, redact: bool) -> Result<(), ClientError> {
     let bytes = if redact {
         redacted_json_bytes(value, true)?
@@ -679,45 +669,6 @@ fn append_markdown_session(
 fn sha256_checksum_hex(checksum: &str) -> Option<String> {
     let value = checksum.strip_prefix("sha256:")?.to_ascii_lowercase();
     (value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(value)
-}
-
-#[cfg(unix)]
-fn sync_directory(path: &Path) -> Result<(), ClientError> {
-    File::open(path)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| export_io(path, error))
-}
-
-#[cfg(unix)]
-fn sync_export_tree(root: &Path) -> Result<(), ClientError> {
-    let mut directories = walkdir::WalkDir::new(root)
-        .follow_links(false)
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| ClientError::Io(format!("{}: {error}", root.display())))?
-        .into_iter()
-        .filter(|entry| entry.file_type().is_dir())
-        .map(|entry| entry.into_path())
-        .collect::<Vec<_>>();
-    directories.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
-    for directory in directories {
-        sync_directory(&directory)?;
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn sync_directory(_path: &Path) -> Result<(), ClientError> {
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn sync_export_tree(_root: &Path) -> Result<(), ClientError> {
-    Ok(())
-}
-
-fn export_io(path: &Path, error: std::io::Error) -> ClientError {
-    ClientError::Io(format!("{}: {error}", path.display()))
 }
 
 #[cfg(test)]

@@ -1050,7 +1050,7 @@ impl RuntimeHost {
         requested_network: bool,
         yolo: bool,
     ) -> Result<ToolRuntime, ClientError> {
-        let mut executor = ToolRuntime::new(policy)
+        let executor = ToolRuntime::new(policy)
             .with_network_access(self.network_access_enabled(requested_network))
             .with_unrestricted_access(yolo)
             .with_process_supervisor(self.execution.process_supervisor.clone());
@@ -1061,24 +1061,6 @@ impl RuntimeHost {
         else {
             return Ok(executor);
         };
-        if !matches!(
-            golutra_agent_tools::browser::connection::BrowserConfig::load(&paths.home)
-                .map_err(|error| ClientError::TaskExecution(error.to_string()))?,
-            Some(golutra_agent_tools::browser::connection::BrowserConfig::Disabled(_))
-        ) {
-            let backend = Arc::new(
-                golutra_agent_tools::browser::router::BrowserRouter::new(
-                    &paths.home,
-                    &workspace_root,
-                    &paths.state_dir.join("browser"),
-                    yolo,
-                )
-                .map_err(|error| ClientError::TaskExecution(error.to_string()))?,
-            );
-            executor = executor
-                .with_external_backend(backend)
-                .map_err(|error| ClientError::TaskExecution(error.to_string()))?;
-        }
         // A fresh installation has no plugin registry. Avoid creating the
         // plugin store and taking its lock for every ordinary task; the next
         // task will observe a registry as soon as a plugin is installed.

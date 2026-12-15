@@ -23,7 +23,7 @@ fn event(
         source: RuntimeEventSource::Tool,
         payload: json!({
             "summary":if kind==RuntimeEventType::BackgroundTaskUpdated {"actual completion"} else {"running receipt"},
-            "envelope":{"tool_call_id":call_id,"tool_name":"browser_run","status":status,"raw_artifact_ref":null,
+            "envelope":{"tool_call_id":call_id,"tool_name":"shell","status":status,"raw_artifact_ref":null,
                 "structured_facts":{"result_pending":kind==RuntimeEventType::ToolCompleted}},
             "metrics":{"duration_ms":duration,"output_bytes":duration*2},
             "changed_files":if kind==RuntimeEventType::BackgroundTaskUpdated {vec!["page.html"]} else {vec![]},
@@ -149,7 +149,7 @@ fn live_report_metrics_count_each_call_and_tool_artifact_once() {
     let receipt = ToolExecutionReport {
         envelope: ToolResultEnvelope {
             tool_call_id: call,
-            tool_name: "browser_run".into(),
+            tool_name: "shell".into(),
             status: ToolResultStatus::Ok,
             summary: "running".into(),
             structured_facts: json!({"result_pending":true}),

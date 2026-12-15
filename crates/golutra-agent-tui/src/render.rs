@@ -820,7 +820,7 @@ pub(crate) fn auth_advanced_config_lines(dialog: &AuthDialogState) -> Vec<Line<'
         auth_option_line(
             2,
             "Reasoning effort",
-            reasoning_effort_label(dialog.reasoning_effort),
+            effort_label(dialog.reasoning_effort),
             dialog.advanced_selected == 2,
         ),
         auth_option_line(
@@ -1287,6 +1287,69 @@ mod turn_layout_tests {
     }
 
     #[test]
+    fn property_truncation_preserves_grapheme_boundaries() {
+        use unicode_segmentation::UnicodeSegmentation;
+        for unit in ["中", "e\u{301}", "👩‍💻", "🇨🇳", "👍🏽", "x"] {
+            let value = format!("A{unit}BC{unit}D");
+            let mut boundaries: Vec<_> = value.grapheme_indices(true).map(|(i, _)| i).collect();
+            boundaries.push(value.len());
+            for width in 0..=display_width(&value) + 1 {
+                let head = truncate_end_to_width(&value, width);
+                let tail = truncate_start_to_width(&value, width);
+                assert!(display_width(&head) <= width && display_width(&tail) <= width);
+                if width >= display_width(&value) {
+                    assert_eq!(head, value);
+                    assert_eq!(tail, value);
+                } else if width > 0 {
+                    let prefix = boundaries
+                        .iter()
+                        .map(|&i| &value[..i])
+                        .rfind(|s| display_width(s) < width)
+                        .unwrap();
+                    let suffix = boundaries
+                        .iter()
+                        .map(|&i| &value[i..])
+                        .find(|s| display_width(s) < width)
+                        .unwrap();
+                    assert_eq!(head, format!("{prefix}…"));
+                    assert_eq!(tail, format!("…{suffix}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn property_turn_selection_is_bounded_and_visible_after_resize() {
+        let app = app();
+        let mut picker = TurnPickerState::new(vec![
+            item("A".into()),
+            item("中文".repeat(10)),
+            item("B".into()),
+        ]);
+        for width in [1, 5, 20, 80] {
+            for height in 0..=12 {
+                let area = Rect::new(0, 0, width, height);
+                let visible = usize::from(height.saturating_sub(1));
+                let layout = turn_picker_visual_layout(area, &picker, &app);
+                for (selected, &(start, end)) in layout.ranges.iter().enumerate() {
+                    picker.selected = selected;
+                    for offset in [0, 1, start, end, usize::MAX] {
+                        picker.scroll_offset = offset;
+                        let top = turn_picker_selection_scroll(area, &picker, &app);
+                        assert!(
+                            top <= turn_picker_max_scroll(area, &picker, &app),
+                            "{area:?} {selected} {top}"
+                        );
+                        if visible > 0 {
+                            assert!(top <= start && top + visible >= end.min(start + visible));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn single_line_beyond_u16_renders_tail_with_cjk_and_graphemes() {
         let mut app = app();
         let prompt = format!("{}终点🏁", "中文👩‍💻".repeat(66_000));
@@ -1379,30 +1442,16 @@ fn turn_picker_visual_layout(
     let mut logical_index = 0;
     let mut visual_rows = 0_usize;
     for (index, item) in picker.items.iter().enumerate() {
-        let selected = false;
-        let style = Style::default()
-            .fg(if selected {
-                palette.text
-            } else {
-                palette.subtle
-            })
-            .add_modifier(if selected {
-                Modifier::BOLD
-            } else {
-                Modifier::empty()
-            });
+        // 选中态由绘制时叠加，缓存只保存普通样式。
+        let style = Style::default().fg(palette.subtle);
         let start = visual_rows;
         let block_line_start = lines.len();
         let prompt = super::tool_detail_data::terminal_text(&item.prompt);
         let mut prompt_lines = prompt.split('\n');
         lines.push(Line::from(vec![
             Span::styled(
-                selection_marker(app, selected),
-                Style::default().fg(if selected {
-                    palette.accent
-                } else {
-                    palette.muted
-                }),
+                selection_marker(app, false),
+                Style::default().fg(palette.muted),
             ),
             Span::styled(
                 format!("{} ", index + 1),
@@ -1489,8 +1538,11 @@ pub(crate) fn turn_picker_selection_scroll(
     picker: &TurnPickerState,
     app: &TuiApp,
 ) -> usize {
-    let layout = turn_picker_visual_layout(area, picker, app);
     let visible_rows = usize::from(area.height.saturating_sub(1));
+    if visible_rows == 0 {
+        return 0;
+    }
+    let layout = turn_picker_visual_layout(area, picker, app);
     let selected = picker.selected.min(layout.ranges.len().saturating_sub(1));
     let (start, end) = layout.ranges.get(selected).copied().unwrap_or((0, 0));
     let current =
@@ -3651,7 +3703,7 @@ pub(crate) fn auth_composer_line(dialog: &AuthDialogState) -> String {
             ),
             2 => format!(
                 "Reasoning effort: {}",
-                reasoning_effort_label(dialog.reasoning_effort)
+                effort_label(dialog.reasoning_effort)
             ),
             3 => {
                 if dialog.context_window_size.is_empty() {
@@ -3789,43 +3841,42 @@ pub(crate) fn workspace_path_label_with_home(path: &Path, home: Option<&Path>) -
 }
 
 pub(crate) fn truncate_end_to_width(value: &str, max_width: usize) -> String {
-    if display_width(value) <= max_width {
-        return value.to_owned();
-    }
+    use unicode_segmentation::UnicodeSegmentation;
     if max_width == 0 {
         return String::new();
     }
-    let mut result = String::new();
-    for character in value.chars() {
-        let mut candidate = result.clone();
-        candidate.push(character);
-        if display_width(&candidate) + 1 > max_width {
-            break;
-        }
-        result.push(character);
+    if display_width(value) <= max_width {
+        return value.to_owned();
     }
-    result.push('…');
-    result
+    let end = fitting_bytes(value.graphemes(true), max_width);
+    format!("{}…", &value[..end])
 }
 
 pub(crate) fn truncate_start_to_width(value: &str, max_width: usize) -> String {
-    if display_width(value) <= max_width {
-        return value.to_owned();
-    }
+    use unicode_segmentation::UnicodeSegmentation;
     if max_width == 0 {
         return String::new();
     }
-    let mut reversed = String::new();
-    for character in value.chars().rev() {
-        let mut candidate = reversed.clone();
-        candidate.push(character);
-        let suffix = candidate.chars().rev().collect::<String>();
-        if display_width(&suffix) + 1 > max_width {
-            break;
-        }
-        reversed.push(character);
+    if display_width(value) <= max_width {
+        return value.to_owned();
     }
-    format!("…{}", reversed.chars().rev().collect::<String>())
+    let start = value.len() - fitting_bytes(value.graphemes(true).rev(), max_width);
+    format!("…{}", &value[start..])
+}
+
+// 先给省略号留一格，按完整字素累加，避免反复分配和测量已处理的前缀。
+fn fitting_bytes<'a>(graphemes: impl Iterator<Item = &'a str>, width: usize) -> usize {
+    let mut remaining = width - 1;
+    let mut bytes = 0;
+    for grapheme in graphemes {
+        let Some(rest) = remaining.checked_sub(unicode_width::UnicodeWidthStr::width(grapheme))
+        else {
+            break;
+        };
+        remaining = rest;
+        bytes += grapheme.len();
+    }
+    bytes
 }
 
 pub(crate) fn display_width(value: &str) -> usize {

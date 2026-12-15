@@ -174,9 +174,6 @@ pub enum SlashDebugCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashCommand {
-    Connect {
-        target: Option<String>,
-    },
     Help,
     WhatsNew,
     New,
@@ -401,11 +398,6 @@ const SEARCHABLE_SLASH_HINTS: &[SlashCommandHint] = &[
         selection: SlashCommandSelection::Execute,
     },
     SlashCommandHint {
-        command: "/connect",
-        description: "connect the selected browser; /connect help for options",
-        selection: SlashCommandSelection::Fill,
-    },
-    SlashCommandHint {
         command: "/logout",
         description: "clear current provider config and reconnect",
         selection: SlashCommandSelection::Execute,
@@ -603,35 +595,26 @@ pub fn slash_command_candidates(input: &str) -> Vec<SlashCommandCandidate> {
         return Vec::new();
     }
 
-    let tokens = input.split_whitespace().collect::<Vec<_>>();
-    let first_token = tokens.first().copied().unwrap_or("/");
-    if first_token != "/" && !looks_like_slash_command_name(first_token) {
+    let mut tokens = input.split_whitespace();
+    let first = tokens.next().unwrap_or("/");
+    if first != "/" && !looks_like_slash_command_name(first) {
         return Vec::new();
     }
-    if tokens.len() > 2 || (tokens.len() > 1 && input.ends_with(char::is_whitespace)) {
+    // 只补全命令与第一个子命令，长提示词无需拆分后续参数。
+    let second = tokens.next();
+    let trailing_space = input.ends_with(char::is_whitespace);
+    if second.is_some() && (trailing_space || tokens.next().is_some()) {
         return Vec::new();
     }
-    let mut suggestions = if matches!(first_token, "/auth" | "/login")
-        && (input.ends_with(char::is_whitespace) || tokens.len() > 1)
-    {
-        let action_prefix = if input.ends_with(char::is_whitespace) && tokens.len() == 1 {
-            ""
-        } else {
-            tokens.get(1).copied().unwrap_or("")
-        };
-        matching_hints(AUTH_SLASH_HINTS, action_prefix, "/auth ")
-    } else if first_token == "/debug" && (input.ends_with(char::is_whitespace) || tokens.len() > 1)
-    {
-        let action_prefix = if input.ends_with(char::is_whitespace) && tokens.len() == 1 {
-            ""
-        } else {
-            tokens.get(1).copied().unwrap_or("")
-        };
-        matching_hints(DEBUG_SLASH_HINTS, action_prefix, "/debug ")
-    } else if tokens.len() > 1 || input.ends_with(char::is_whitespace) {
-        Vec::new()
+    let mut suggestions = if second.is_none() && !trailing_space {
+        matching_hints(SEARCHABLE_SLASH_HINTS, first, "")
     } else {
-        matching_hints(SEARCHABLE_SLASH_HINTS, first_token, "")
+        let prefix = second.unwrap_or_default();
+        match first {
+            "/auth" | "/login" => matching_hints(AUTH_SLASH_HINTS, prefix, "/auth "),
+            "/debug" => matching_hints(DEBUG_SLASH_HINTS, prefix, "/debug "),
+            _ => return Vec::new(),
+        }
     };
 
     if input == "/" {
@@ -693,43 +676,17 @@ pub fn parse_slash_input(input: &str) -> SlashInput {
     if !trimmed.starts_with('/') {
         return SlashInput::Prompt(trimmed.to_owned());
     }
-    let tokens = trimmed
-        .split_whitespace()
-        .map(ToOwned::to_owned)
-        .collect::<Vec<_>>();
-    let Some(command) = tokens.first().map(|value| value.as_str()) else {
-        return SlashInput::Empty;
-    };
+    let command = trimmed.split_whitespace().next().unwrap_or_default();
     // 命令名只有 `/?`，或 `/` 加 ASCII 字母开头、后接字母数字和连字符。
     // 路径、扩展名、标点、下划线都不是命令，原样交给模型，避免再报 unknown slash command。
     if !looks_like_slash_command_name(command) {
         return SlashInput::Prompt(trimmed.to_owned());
     }
+    let tokens = trimmed
+        .split_whitespace()
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
     match command {
-        "/connect"
-            if tokens.len() <= 2
-                && tokens.get(1).is_none_or(|v| {
-                    [
-                        "auto", "help", "confirm-install-ego",
-                        "ego",
-                        "chrome",
-                        "launch", "launch-chrome", "launch-ego",
-                        "status", "details",
-                        "install-ego",
-                        "install-chrome",
-                        "disconnect",
-                        "cancel",
-                    ]
-                    .contains(&v.as_str())
-                }) =>
-        {
-            SlashInput::Command(SlashCommand::Connect {
-                target: tokens.get(1).cloned(),
-            })
-        }
-        "/connect" => SlashInput::Error(
-            "Use /connect [auto|ego|chrome|help|launch|launch-chrome|launch-ego|status|details|install-ego|confirm-install-ego|install-chrome|disconnect|cancel]".into(),
-        ),
         "/help" | "/?" => SlashInput::Command(SlashCommand::Help),
         "/whats-new" => SlashInput::Command(SlashCommand::WhatsNew),
         "/new" => SlashInput::Command(SlashCommand::New),
@@ -1886,6 +1843,17 @@ mod tests {
             slash_command_suggestions("/debug "),
             vec!["/debug switch - toggle expanded or compact observations".to_owned()]
         );
+    }
+
+    #[test]
+    fn property_debug_switch_can_be_found_from_every_nonempty_name_prefix() {
+        let command = "/debug switch";
+        for i in 2..=command.len() {
+            let input = &command[..i];
+            let hints = slash_command_candidates(input);
+            assert!(hints.len() <= 5);
+            assert!(hints.iter().any(|hint| hint.command == command), "{input}");
+        }
     }
 
     #[test]

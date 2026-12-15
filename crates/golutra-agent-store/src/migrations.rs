@@ -295,23 +295,15 @@ async fn begin_immediate_with_retry(connection: &mut SqliteConnection) -> Result
             .await
         {
             Ok(_) => return Ok(()),
-            Err(error) if is_sqlite_busy(&error) && attempt < MIGRATION_LOCK_RETRIES => {
+            Err(error)
+                if super::is_sqlite_busy_error(&error) && attempt < MIGRATION_LOCK_RETRIES =>
+            {
                 sleep(MIGRATION_RETRY_DELAY).await;
             }
             Err(error) => return Err(error.to_string()),
         }
     }
     unreachable!("migration lock retry loop always returns")
-}
-
-fn is_sqlite_busy(error: &sqlx::Error) -> bool {
-    matches!(
-        error,
-        sqlx::Error::Database(database_error)
-            if database_error
-                .code()
-                .is_some_and(|code| code == "5" || code == "6")
-    )
 }
 
 async fn initialize_current(connection: &mut SqliteConnection) -> Result<(), String> {

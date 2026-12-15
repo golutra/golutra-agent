@@ -18,9 +18,8 @@ external logic verifier, records peak concurrency, per-agent input/output/cache
 usage, provider time, resource waits, result delivery latency and process cleanup.
 Missing usage remains explicit. Token totals are not a monetary cost estimate.
 
-After timing, use `serve.mjs OUTPUT_DIRECTORY` for a loopback-only preview. Follow
-the installed ego-browser skill, use one TaskSpace for the assessment and inspect
-each page before invoking `checkGame(page, OUTPUT_DIRECTORY)` from `browser-qa.mjs`.
+After timing, use `serve.mjs OUTPUT_DIRECTORY` for a loopback-only preview. Inspect
+each page in a compatible automation session before invoking `checkGame(page, OUTPUT_DIRECTORY)` from `browser-qa.mjs`.
 Register page error observation before navigation and read the generated screenshots.
 The browser checks use real keys and clicks; `__orbitSnapshot` only observes state.
 They also wait for natural game over and verify restart, without changing game state.

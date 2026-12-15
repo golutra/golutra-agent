@@ -33,8 +33,5 @@
     "agent-runtime",
     "tui"
   ],
-  "type": "module",
-  "dependencies": {
-    "@jackwener/opencli": "2.0.3"
-  }
+  "type": "module"
 }

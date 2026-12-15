@@ -12,7 +12,7 @@ use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{ComposerInput, ResumeSelectionDirection, cycle_reasoning_effort};
+use super::{ComposerInput, ResumeSelectionDirection, cycle_reasoning_effort, effort_label};
 
 #[derive(Debug)]
 pub(crate) struct PendingModelDiscovery {
@@ -746,18 +746,6 @@ pub(crate) const AUTH_GROUP_ITEMS: &[(&str, &str)] = &[
     ("Quit", "Leave without changing provider settings"),
 ];
 
-pub(crate) fn reasoning_effort_label(value: Option<ProviderReasoningEffort>) -> &'static str {
-    match value {
-        None => "default",
-        Some(ProviderReasoningEffort::Low) => "low",
-        Some(ProviderReasoningEffort::Medium) => "medium",
-        Some(ProviderReasoningEffort::High) => "high",
-        Some(ProviderReasoningEffort::Xhigh) => "xhigh",
-        Some(ProviderReasoningEffort::Max) => "max",
-        Some(ProviderReasoningEffort::Ultra) => "ultra",
-    }
-}
-
 pub(crate) fn generation_config_summary(config: Option<&ProviderGenerationConfig>) -> String {
     let Some(config) = config else {
         return "default".to_owned();
@@ -767,10 +755,7 @@ pub(crate) fn generation_config_summary(config: Option<&ProviderGenerationConfig
         parts.push("thinking=on".to_owned());
     }
     if let Some(reasoning_effort) = config.reasoning_effort {
-        parts.push(format!(
-            "effort={}",
-            reasoning_effort_label(Some(reasoning_effort))
-        ));
+        parts.push(format!("effort={}", effort_label(Some(reasoning_effort))));
     }
     if let Some(context_window_size) = config.context_window_size {
         parts.push(format!("context={context_window_size}"));

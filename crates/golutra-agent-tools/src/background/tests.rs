@@ -112,30 +112,33 @@ impl BackgroundToolObserver for Observer {
 }
 
 #[derive(Debug)]
-struct Browser {
+struct GatedBackend {
     calls: AtomicUsize,
     started: Semaphore,
     release: Semaphore,
-    cancellation_needs_cleanup: bool,
 }
 
-impl Browser {
+impl GatedBackend {
     fn new() -> Self {
         Self {
             calls: AtomicUsize::new(0),
             started: Semaphore::new(0),
             release: Semaphore::new(0),
-            cancellation_needs_cleanup: false,
         }
     }
 }
 
 #[async_trait]
-impl ExternalToolBackend for Browser {
+impl ExternalToolBackend for GatedBackend {
     fn contracts(&self) -> Vec<ToolContract> {
-        let mut config = crate::browser::browser_contract("browser_config");
-        config.input_schema = json!({"type":"object","properties":{"browser_backend":{"type":"string"}},"additionalProperties":false});
-        vec![crate::browser::browser_contract("browser_run"), config]
+        let mut contract = crate::ToolRegistry::default()
+            .contract("read_file")
+            .unwrap()
+            .clone();
+        contract.tool_name = "fixture_job".into();
+        contract.side_effect_type = SideEffectType::ExternalSystem;
+        contract.input_schema = json!({"type":"object","properties":{"code":{"type":"string"}},"additionalProperties":false});
+        vec![contract]
     }
 
     fn timeout(&self, _: &ToolRequest) -> Duration {
@@ -144,40 +147,44 @@ impl ExternalToolBackend for Browser {
 
     async fn call(
         &self,
-        request: &ToolRequest,
+        _: &ToolRequest,
         cancel: CancellationToken,
     ) -> Result<ExternalToolOutput, ToolError> {
-        if request.tool_name == "browser_config" {
-            return Ok(ExternalToolOutput {
-                summary: "selection fixture".into(),
-                content: String::new(),
-                structured_facts: json!({"selection_changed":true}),
-                is_error: false,
-                images: vec![],
-            });
-        }
-        assert!(
-            request.arguments.get("background").is_none(),
-            "supervisor option must not reach SDK"
-        );
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.started.add_permits(1);
         tokio::select! {
             () = cancel.cancelled() => {
-                if self.cancellation_needs_cleanup {
-                    self.release.acquire().await.unwrap().forget();
-                }
                 return Err(ToolError::Execution("cancelled".into()));
             },
             permit = self.release.acquire() => permit.unwrap().forget(),
         }
         Ok(ExternalToolOutput {
-            summary: "browser finished".into(),
+            summary: "backend finished".into(),
             content: "observed result".into(),
             structured_facts: json!({"observed":true}),
             is_error: false,
             images: vec![],
         })
+    }
+}
+
+impl ToolRuntime {
+    async fn submit_fixture(
+        &self,
+        request: ToolRequest,
+        cancel: CancellationToken,
+    ) -> Result<ToolExecutionReport, ToolError> {
+        let binding = self.background.as_ref().unwrap();
+        let policy = self.evaluate(&request)?;
+        binding
+            .supervisor
+            .submit(
+                self.clone(),
+                ToolInvocation::new(request, policy, false),
+                binding.observer.clone(),
+                cancel,
+            )
+            .await
     }
 }
 
@@ -196,11 +203,11 @@ fn runtime(
     root: &std::path::Path,
     supervisor: &BackgroundToolSupervisor,
     observer: Arc<Observer>,
-    browser: Arc<Browser>,
+    backend: Arc<GatedBackend>,
 ) -> ToolRuntime {
     ToolRuntime::new(WorkspacePolicy::new(root).unwrap())
         .with_unrestricted_access(true)
-        .with_external_backend(browser)
+        .with_external_backend(backend)
         .unwrap()
         .with_background_supervisor(supervisor.clone(), observer)
         .unwrap()
@@ -217,8 +224,8 @@ async fn settled(supervisor: &BackgroundToolSupervisor, session: SessionId) {
     .expect("background job did not durably settle");
 }
 
-async fn started(browser: &Browser) {
-    tokio::time::timeout(Duration::from_secs(10), browser.started.acquire())
+async fn started(backend: &GatedBackend) {
+    tokio::time::timeout(Duration::from_secs(10), backend.started.acquire())
         .await
         .unwrap()
         .unwrap()
@@ -226,20 +233,16 @@ async fn started(browser: &Browser) {
 }
 
 #[tokio::test]
-async fn result_delivery_retries_do_not_repeat_browser_effects() {
+async fn result_delivery_retries_do_not_repeat_backend_effects() {
     let root = tempfile::tempdir().unwrap();
     let supervisor = BackgroundToolSupervisor::new();
     let observer = Arc::new(Observer::default());
     observer.failures.store(2, Ordering::SeqCst);
-    let browser = Arc::new(Browser::new());
-    let runtime = runtime(root.path(), &supervisor, observer.clone(), browser.clone());
-    let call = request(
-        SessionId::new(),
-        "browser_run",
-        json!({"code":"click()","background":true}),
-    );
+    let backend = Arc::new(GatedBackend::new());
+    let runtime = runtime(root.path(), &supervisor, observer.clone(), backend.clone());
+    let call = request(SessionId::new(), "fixture_job", json!({"code":"effect"}));
     let initial = runtime
-        .execute(call.clone(), CancellationToken::new())
+        .submit_fixture(call.clone(), CancellationToken::new())
         .await
         .unwrap();
     assert_eq!(
@@ -247,19 +250,19 @@ async fn result_delivery_retries_do_not_repeat_browser_effects() {
         call.tool_call_id.to_string()
     );
     assert_eq!(initial.envelope.structured_facts["terminal"], false);
-    started(&browser).await;
+    started(&backend).await;
     assert!(supervisor.has_pending(call.session_id, call.turn_id));
     let duplicate = runtime
-        .execute(call.clone(), CancellationToken::new())
+        .submit_fixture(call.clone(), CancellationToken::new())
         .await
         .unwrap();
     assert_eq!(
         duplicate.envelope.structured_facts["background_task_id"],
         call.tool_call_id.to_string()
     );
-    browser.release.add_permits(1);
+    backend.release.add_permits(1);
     settled(&supervisor, call.session_id).await;
-    assert_eq!(browser.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
     assert_eq!(observer.admissions.load(Ordering::SeqCst), 1);
     assert_eq!(observer.deliveries.load(Ordering::SeqCst), 3);
     assert_eq!(observer.records.lock().unwrap().len(), 1);
@@ -282,17 +285,14 @@ async fn cancelled_caller_during_durable_admission_leaves_a_terminal_record() {
         admission_gate: Some(gate.clone()),
         ..Observer::default()
     });
-    let browser = Arc::new(Browser::new());
-    let runtime = runtime(root.path(), &supervisor, observer.clone(), browser.clone());
-    let call = request(
-        SessionId::new(),
-        "browser_run",
-        json!({"code":"click()","background":true}),
-    );
+    let backend = Arc::new(GatedBackend::new());
+    let runtime = runtime(root.path(), &supervisor, observer.clone(), backend.clone());
+    let call = request(SessionId::new(), "fixture_job", json!({"code":"effect"}));
     let cancellation = CancellationToken::new();
     let owned_call = call.clone();
     let owned_cancel = cancellation.clone();
-    let submitting = tokio::spawn(async move { runtime.execute(owned_call, owned_cancel).await });
+    let submitting =
+        tokio::spawn(async move { runtime.submit_fixture(owned_call, owned_cancel).await });
     tokio::time::timeout(Duration::from_secs(3), async {
         while observer.admissions.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
@@ -305,7 +305,7 @@ async fn cancelled_caller_during_durable_admission_leaves_a_terminal_record() {
     let _ = submitting.await;
     gate.add_permits(1);
     settled(&supervisor, call.session_id).await;
-    assert_eq!(browser.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
     assert_eq!(
         observer.records.lock().unwrap()[0].envelope.status,
         ToolResultStatus::Cancelled
@@ -322,17 +322,13 @@ async fn control_handles_are_published_only_after_durable_admission() {
         admission_gate: Some(gate.clone()),
         ..Observer::default()
     });
-    let browser = Arc::new(Browser::new());
-    let runtime = runtime(root.path(), &supervisor, observer.clone(), browser.clone());
-    let call = request(
-        SessionId::new(),
-        "browser_run",
-        json!({"code":"click()","background":true}),
-    );
+    let backend = Arc::new(GatedBackend::new());
+    let runtime = runtime(root.path(), &supervisor, observer.clone(), backend.clone());
+    let call = request(SessionId::new(), "fixture_job", json!({"code":"effect"}));
     let submitting = {
         let runtime = runtime.clone();
         let call = call.clone();
-        tokio::spawn(async move { runtime.execute(call, CancellationToken::new()).await })
+        tokio::spawn(async move { runtime.submit_fixture(call, CancellationToken::new()).await })
     };
     tokio::time::timeout(Duration::from_secs(3), async {
         while observer.admissions.load(Ordering::SeqCst) == 0 {
@@ -374,7 +370,7 @@ async fn control_handles_are_published_only_after_durable_admission() {
             .is_some()
     );
     assert_eq!(supervisor.list(call.session_id).len(), 1);
-    started(&browser).await;
+    started(&backend).await;
     let stopped = runtime
         .execute(
             request(
@@ -402,164 +398,33 @@ async fn failed_admission_never_executes_and_reused_call_id_cannot_change_argume
     let supervisor = BackgroundToolSupervisor::new();
     let observer = Arc::new(Observer::default());
     observer.reject.store(true, Ordering::SeqCst);
-    let browser = Arc::new(Browser::new());
-    let runtime = runtime(root.path(), &supervisor, observer.clone(), browser.clone());
-    let call = request(
-        SessionId::new(),
-        "browser_run",
-        json!({"code":"click()","background":true}),
-    );
+    let backend = Arc::new(GatedBackend::new());
+    let runtime = runtime(root.path(), &supervisor, observer.clone(), backend.clone());
+    let call = request(SessionId::new(), "fixture_job", json!({"code":"effect"}));
     assert!(
         runtime
-            .execute(call.clone(), CancellationToken::new())
+            .submit_fixture(call.clone(), CancellationToken::new())
             .await
             .is_err()
     );
-    assert_eq!(browser.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
     assert!(!supervisor.has_pending(call.session_id, None));
     observer.reject.store(false, Ordering::SeqCst);
     runtime
-        .execute(call.clone(), CancellationToken::new())
+        .submit_fixture(call.clone(), CancellationToken::new())
         .await
         .unwrap();
     let mut changed = call.clone();
     changed.arguments["code"] = json!("different()");
     assert!(
         runtime
-            .execute(changed, CancellationToken::new())
+            .submit_fixture(changed, CancellationToken::new())
             .await
             .is_err()
     );
     supervisor.cancel_session(call.session_id);
     settled(&supervisor, call.session_id).await;
-    assert!(browser.calls.load(Ordering::SeqCst) <= 1);
-    supervisor.shutdown_and_wait().await;
-}
-
-#[tokio::test]
-async fn synchronous_browser_calls_wait_for_background_resource_ownership() {
-    let root = tempfile::tempdir().unwrap();
-    let supervisor = BackgroundToolSupervisor::new();
-    let observer = Arc::new(Observer::default());
-    let browser = Arc::new(Browser::new());
-    let runtime = runtime(root.path(), &supervisor, observer, browser.clone());
-    let first = request(
-        SessionId::new(),
-        "browser_run",
-        json!({"code":"click()","background":true}),
-    );
-    runtime
-        .execute(first.clone(), CancellationToken::new())
-        .await
-        .unwrap();
-    started(&browser).await;
-    let other = request(SessionId::new(), "browser_run", json!({"code":"read()"}));
-    let next = tokio::spawn(async move { runtime.execute(other, CancellationToken::new()).await });
-    tokio::task::yield_now().await;
-    assert_eq!(browser.calls.load(Ordering::SeqCst), 1);
-    assert!(!next.is_finished());
-    browser.release.add_permits(1);
-    settled(&supervisor, first.session_id).await;
-    started(&browser).await;
-    browser.release.add_permits(1);
-    assert_eq!(
-        next.await.unwrap().unwrap().envelope.status,
-        ToolResultStatus::Ok
-    );
-    assert_eq!(browser.calls.load(Ordering::SeqCst), 2);
-    supervisor.shutdown_and_wait().await;
-}
-
-#[tokio::test]
-async fn queued_browser_work_blocks_selection_before_backend_dispatch() {
-    let root = tempfile::tempdir().unwrap();
-    let supervisor = BackgroundToolSupervisor::new();
-    let browser = Arc::new(Browser::new());
-    let runtime = runtime(
-        root.path(),
-        &supervisor,
-        Arc::new(Observer::default()),
-        browser.clone(),
-    );
-    let occupied = supervisor.inner.browser_slots.acquire().await.unwrap();
-    let first = request(
-        SessionId::new(),
-        "browser_run",
-        json!({"code":"queued()","background":true}),
-    );
-    runtime
-        .execute(first.clone(), CancellationToken::new())
-        .await
-        .unwrap();
-    assert!(supervisor.has_pending(first.session_id, None));
-    assert_eq!(browser.calls.load(Ordering::SeqCst), 0);
-    let select = request(
-        first.session_id,
-        "browser_config",
-        json!({"browser_backend":"ego"}),
-    );
-    let result = tokio::time::timeout(
-        Duration::from_secs(2),
-        runtime.execute(select.clone(), CancellationToken::new()),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(result.envelope.status, ToolResultStatus::Error);
-    assert_eq!(result.envelope.structured_facts["code"], "browser_busy");
-    assert_eq!(result.envelope.structured_facts["selection_changed"], false);
-    supervisor.cancel_session(first.session_id);
-    drop(occupied);
-    settled(&supervisor, first.session_id).await;
-    let result = runtime
-        .execute(
-            ToolRequest {
-                tool_call_id: ToolCallId::new(),
-                ..select
-            },
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(result.envelope.structured_facts["selection_changed"], true);
-    supervisor.shutdown_and_wait().await;
-}
-
-#[tokio::test]
-async fn browser_resource_permit_outlives_the_callers_cancellation_cleanup_window() {
-    let root = tempfile::tempdir().unwrap();
-    let supervisor = BackgroundToolSupervisor::new();
-    let observer = Arc::new(Observer::default());
-    let mut backend = Browser::new();
-    backend.cancellation_needs_cleanup = true;
-    let browser = Arc::new(backend);
-    let runtime = runtime(root.path(), &supervisor, observer, browser.clone());
-    let first = request(
-        SessionId::new(),
-        "browser_run",
-        json!({"code":"click()","background":true}),
-    );
-    let cancellation = CancellationToken::new();
-    runtime
-        .execute(first.clone(), cancellation.clone())
-        .await
-        .unwrap();
-    started(&browser).await;
-    cancellation.cancel();
-    settled(&supervisor, first.session_id).await;
-    let next_call = request(SessionId::new(), "browser_run", json!({"code":"read()"}));
-    let next =
-        tokio::spawn(async move { runtime.execute(next_call, CancellationToken::new()).await });
-    tokio::task::yield_now().await;
-    assert_eq!(browser.calls.load(Ordering::SeqCst), 1);
-    assert!(!next.is_finished());
-    browser.release.add_permits(1);
-    started(&browser).await;
-    browser.release.add_permits(1);
-    assert_eq!(
-        next.await.unwrap().unwrap().envelope.status,
-        ToolResultStatus::Ok
-    );
+    assert!(backend.calls.load(Ordering::SeqCst) <= 1);
     supervisor.shutdown_and_wait().await;
 }
 
@@ -568,15 +433,11 @@ async fn controls_are_session_scoped_and_cancel_pending_delivery_without_replay(
     let root = tempfile::tempdir().unwrap();
     let supervisor = BackgroundToolSupervisor::new();
     let observer = Arc::new(Observer::default());
-    let browser = Arc::new(Browser::new());
-    let runtime = runtime(root.path(), &supervisor, observer, browser.clone());
-    let call = request(
-        SessionId::new(),
-        "browser_run",
-        json!({"code":"click()","background":true}),
-    );
+    let backend = Arc::new(GatedBackend::new());
+    let runtime = runtime(root.path(), &supervisor, observer, backend.clone());
+    let call = request(SessionId::new(), "fixture_job", json!({"code":"effect"}));
     runtime
-        .execute(call.clone(), CancellationToken::new())
+        .submit_fixture(call.clone(), CancellationToken::new())
         .await
         .unwrap();
     assert!(
@@ -603,7 +464,7 @@ async fn controls_are_session_scoped_and_cancel_pending_delivery_without_replay(
         status.status,
         BackgroundTaskStatus::Cancelled | BackgroundTaskStatus::OutcomeUnknown
     ));
-    assert!(browser.calls.load(Ordering::SeqCst) <= 1);
+    assert!(backend.calls.load(Ordering::SeqCst) <= 1);
     supervisor.shutdown_and_wait().await;
 }
 
@@ -612,16 +473,12 @@ async fn cancel_after_completion_revokes_wake_without_rewriting_result() {
     let root = tempfile::tempdir().unwrap();
     let supervisor = BackgroundToolSupervisor::new();
     let observer = Arc::new(Observer::default());
-    let browser = Arc::new(Browser::new());
-    let runtime = runtime(root.path(), &supervisor, observer.clone(), browser.clone());
-    let call = request(
-        SessionId::new(),
-        "browser_run",
-        json!({"code":"click()","background":true}),
-    );
-    browser.release.add_permits(1);
+    let backend = Arc::new(GatedBackend::new());
+    let runtime = runtime(root.path(), &supervisor, observer.clone(), backend.clone());
+    let call = request(SessionId::new(), "fixture_job", json!({"code":"effect"}));
+    backend.release.add_permits(1);
     runtime
-        .execute(call.clone(), CancellationToken::new())
+        .submit_fixture(call.clone(), CancellationToken::new())
         .await
         .unwrap();
     settled(&supervisor, call.session_id).await;
@@ -645,7 +502,7 @@ async fn cancel_after_completion_revokes_wake_without_rewriting_result() {
         *observer.cancellations.lock().unwrap(),
         vec![(call.session_id, call.turn_id, call.tool_call_id)]
     );
-    assert_eq!(browser.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         supervisor
             .take_completed_report(call.session_id, call.tool_call_id)
@@ -667,7 +524,7 @@ async fn shell_background_uses_existing_process_and_reports_real_terminal_output
         root.path(),
         &supervisor,
         observer.clone(),
-        Arc::new(Browser::new()),
+        Arc::new(GatedBackend::new()),
     );
     let call = request(
         SessionId::new(),
@@ -720,61 +577,30 @@ async fn shell_background_uses_existing_process_and_reports_real_terminal_output
 }
 
 #[tokio::test]
-async fn expired_job_deadline_prevents_browser_dispatch() {
+async fn expired_job_deadline_prevents_backend_dispatch() {
     let root = tempfile::tempdir().unwrap();
     let supervisor = BackgroundToolSupervisor::new();
     let observer = Arc::new(Observer::default());
-    let browser = Arc::new(Browser::new());
-    let runtime = runtime(root.path(), &supervisor, observer.clone(), browser.clone());
-    let call = request(
-        SessionId::new(),
-        "browser_run",
-        json!({"code":"click()","background":true}),
-    );
+    let backend = Arc::new(GatedBackend::new());
+    let runtime = runtime(root.path(), &supervisor, observer.clone(), backend.clone());
+    let call = request(SessionId::new(), "fixture_job", json!({"code":"effect"}));
     let policy = runtime.evaluate(&call).unwrap();
-    runtime
-        .invoke(
+    supervisor
+        .submit(
+            runtime,
             ToolInvocation::new(call.clone(), policy, false)
                 .with_deadline(tokio::time::Instant::now()),
+            observer.clone(),
             CancellationToken::new(),
-            None,
         )
         .await
         .unwrap();
     settled(&supervisor, call.session_id).await;
-    assert_eq!(browser.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
     assert_eq!(
         observer.records.lock().unwrap()[0].envelope.status,
         ToolResultStatus::Timeout
     );
-    supervisor.shutdown_and_wait().await;
-}
-
-#[tokio::test]
-async fn registration_order_and_false_background_option_keep_short_calls_synchronous() {
-    let root = tempfile::tempdir().unwrap();
-    let supervisor = BackgroundToolSupervisor::new();
-    let observer = Arc::new(Observer::default());
-    let browser = Arc::new(Browser::new());
-    browser.release.add_permits(1);
-    let runtime = ToolRuntime::new(WorkspacePolicy::new(root.path()).unwrap())
-        .with_unrestricted_access(true)
-        .with_background_supervisor(supervisor.clone(), observer.clone())
-        .unwrap()
-        .with_external_backend(browser.clone())
-        .unwrap();
-    let call = request(
-        SessionId::new(),
-        "browser_run",
-        json!({"code":"read()","background":false}),
-    );
-    let report = runtime
-        .execute(call, CancellationToken::new())
-        .await
-        .unwrap();
-    assert_eq!(report.envelope.status, ToolResultStatus::Ok);
-    assert_eq!(browser.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(observer.admissions.load(Ordering::SeqCst), 0);
     supervisor.shutdown_and_wait().await;
 }
 
@@ -803,7 +629,7 @@ fn oversized_verification_output_is_explicitly_incomplete_instead_of_sliced() {
 fn retained_screenshots_keep_bytes_and_image_budget_is_released() {
     let call = request(
         SessionId::new(),
-        "browser_run",
+        "fixture_job",
         json!({"code":"screenshot()"}),
     );
     let policy = crate::execution_policy(&call, PolicyDecision::Allow, "test");
@@ -848,8 +674,35 @@ fn retained_screenshots_keep_bytes_and_image_budget_is_released() {
 }
 
 #[test]
+fn waiting_for_user_requires_an_explicit_signal() {
+    let call = request(SessionId::new(), "fixture_job", json!({}));
+    let policy = crate::execution_policy(&call, PolicyDecision::Allow, "test");
+    let mut report = success_report(call, "done", json!({}), String::new(), vec![], policy);
+    for facts in [
+        json!({"waiting_for_user":true}),
+        json!({"phase":"waiting_for_user"}),
+    ] {
+        report.envelope.structured_facts = facts;
+        assert_eq!(
+            background_report_status(&report),
+            BackgroundTaskStatus::WaitingForUser
+        );
+    }
+    report.envelope.structured_facts = json!({"code":"waiting_for_user", "phase":"done"});
+    assert_eq!(
+        background_report_status(&report),
+        BackgroundTaskStatus::Succeeded
+    );
+    report.envelope.status = ToolResultStatus::Error;
+    assert_eq!(
+        background_report_status(&report),
+        BackgroundTaskStatus::Failed
+    );
+}
+
+#[test]
 fn unknown_effects_are_not_reported_as_success() {
-    let call = request(SessionId::new(), "browser_run", json!({"code":"click()"}));
+    let call = request(SessionId::new(), "fixture_job", json!({"code":"effect"}));
     let policy = crate::execution_policy(&call, PolicyDecision::Allow, "test");
     let report = success_report(
         call,
@@ -865,126 +718,29 @@ fn unknown_effects_are_not_reported_as_success() {
     );
 }
 
-#[test]
-fn browser_unknown_error_codes_preserve_uncertainty() {
-    for code in [
-        "opencli_outcome_unknown",
-        "browser_outcome_unknown",
-        "browser_launch_unknown",
-    ] {
-        let call = request(SessionId::new(), "browser_run", json!({"action":"open"}));
-        let policy = crate::execution_policy(&call, PolicyDecision::Allow, "test");
-        let mut report = success_report(
-            call,
-            "browser may already have acted",
-            json!({"code":code,"automatic_retry":false}),
-            String::new(),
-            vec![],
-            policy,
-        );
-        report.envelope.status = ToolResultStatus::Error;
-        assert_eq!(
-            background_report_status(&report),
-            BackgroundTaskStatus::OutcomeUnknown,
-            "{code} must not be flattened into a safely retryable failure"
-        );
-        report.envelope.structured_facts = json!({"code":"opencli_unavailable"});
-        assert_eq!(
-            background_report_status(&report),
-            BackgroundTaskStatus::Failed
-        );
-    }
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn queued_browser_jobs_do_not_starve_independent_shell_work() {
-    let root = tempfile::tempdir().unwrap();
-    let supervisor = BackgroundToolSupervisor::new();
-    let observer = Arc::new(Observer::default());
-    let browser = Arc::new(Browser::new());
-    let runtime = runtime(root.path(), &supervisor, observer, browser.clone());
-    let browser_session = SessionId::new();
-    let cancel = CancellationToken::new();
-    let first = request(
-        browser_session,
-        "browser_run",
-        json!({"code":"click()","background":true}),
-    );
-    runtime.execute(first, cancel.clone()).await.unwrap();
-    started(&browser).await;
-    for _ in 1..MAX_ACTIVE {
-        runtime
-            .execute(
-                request(
-                    browser_session,
-                    "browser_run",
-                    json!({"code":"click()","background":true}),
-                ),
-                cancel.clone(),
-            )
-            .await
-            .unwrap();
-    }
-    let shell = request(
-        SessionId::new(),
-        "shell",
-        json!({"command":"printf independent","background":true,"timeout_ms":5000}),
-    );
-    runtime
-        .execute(shell.clone(), CancellationToken::new())
-        .await
-        .unwrap();
-    tokio::time::timeout(
-        Duration::from_secs(3),
-        settled(&supervisor, shell.session_id),
-    )
-    .await
-    .expect("browser queue starved shell execution");
-    assert_eq!(
-        supervisor
-            .status(shell.session_id, shell.tool_call_id)
-            .unwrap()
-            .status,
-        BackgroundTaskStatus::Succeeded
-    );
-    assert_eq!(browser.calls.load(Ordering::SeqCst), 1);
-    cancel.cancel();
-    settled(&supervisor, browser_session).await;
-    supervisor.shutdown_and_wait().await;
-}
-
 #[tokio::test]
 async fn capacity_does_not_evict_unconsumed_verification_reports() {
     let root = tempfile::tempdir().unwrap();
     let supervisor = BackgroundToolSupervisor::new();
     let observer = Arc::new(Observer::default());
-    let browser = Arc::new(Browser::new());
-    browser.release.add_permits(MAX_RETAINED);
-    let runtime = runtime(root.path(), &supervisor, observer.clone(), browser.clone());
+    let backend = Arc::new(GatedBackend::new());
+    backend.release.add_permits(MAX_RETAINED);
+    let runtime = runtime(root.path(), &supervisor, observer.clone(), backend.clone());
     let session = SessionId::new();
     let mut first = None;
     for _ in 0..MAX_RETAINED {
-        let call = request(
-            session,
-            "browser_run",
-            json!({"code":"read()","background":true}),
-        );
+        let call = request(session, "fixture_job", json!({"code":"read"}));
         first.get_or_insert(call.tool_call_id);
         runtime
-            .execute(call, CancellationToken::new())
+            .submit_fixture(call, CancellationToken::new())
             .await
             .unwrap();
     }
     settled(&supervisor, session).await;
-    let extra = request(
-        session,
-        "browser_run",
-        json!({"code":"read()","background":true}),
-    );
+    let extra = request(session, "fixture_job", json!({"code":"read"}));
     assert!(
         runtime
-            .execute(extra.clone(), CancellationToken::new())
+            .submit_fixture(extra.clone(), CancellationToken::new())
             .await
             .is_err()
     );
@@ -994,9 +750,9 @@ async fn capacity_does_not_evict_unconsumed_verification_reports() {
             .take_background_completed_report(session, first.unwrap())
             .is_some()
     );
-    browser.release.add_permits(1);
+    backend.release.add_permits(1);
     runtime
-        .execute(extra, CancellationToken::new())
+        .submit_fixture(extra, CancellationToken::new())
         .await
         .unwrap();
     settled(&supervisor, session).await;

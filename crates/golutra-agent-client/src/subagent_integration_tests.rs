@@ -3,47 +3,6 @@ use chrono::Utc;
 use golutra_agent_runtime::ConfiguredAgentRun;
 use golutra_agent_tools::TaskDelegationBackend;
 
-#[derive(Debug)]
-struct MixedBrowser {
-    calls: std::sync::atomic::AtomicUsize,
-}
-#[async_trait]
-impl golutra_agent_tools::ExternalToolBackend for MixedBrowser {
-    fn capabilities(&self) -> HashMap<String, golutra_agent_tools::ToolCapabilities> {
-        HashMap::from([(
-            "browser_run".into(),
-            golutra_agent_tools::ToolCapabilities {
-                available_in_coding_profile: true,
-                ..Default::default()
-            },
-        )])
-    }
-    fn contracts(&self) -> Vec<golutra_agent_core::ToolContract> {
-        let mut contract = golutra_agent_tools::ToolRegistry::default()
-            .contract("shell")
-            .unwrap()
-            .clone();
-        contract.tool_name = "browser_run".into();
-        contract.side_effect_type = golutra_agent_core::SideEffectType::ExternalSystem;
-        contract.input_schema = json!({"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false});
-        vec![contract]
-    }
-    async fn call(
-        &self,
-        _request: &ToolRequest,
-        _cancel: CancellationToken,
-    ) -> Result<golutra_agent_tools::ExternalToolOutput, golutra_agent_tools::ToolError> {
-        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(golutra_agent_tools::ExternalToolOutput {
-            summary: "browser fixture failed once".into(),
-            content: "no browser side effect was repeated".into(),
-            structured_facts: json!({"fixture_failure":true}),
-            is_error: true,
-            images: vec![],
-        })
-    }
-}
-
 struct MixedProvider {
     calls: std::sync::atomic::AtomicUsize,
     requests: Arc<std::sync::Mutex<Vec<golutra_agent_llm::ProviderRequest>>>,
@@ -75,9 +34,9 @@ impl golutra_agent_llm::LlmProvider for MixedProvider {
                     arguments: json!({"command":"printf x >> effect.txt","background":true}),
                 },
                 ProviderToolCall {
-                    tool_call_id: "browser".into(),
-                    tool_name: "browser_run".into(),
-                    arguments: json!({"code":"return 'fixture'","background":true}),
+                    tool_call_id: "failed-command".into(),
+                    tool_name: "shell".into(),
+                    arguments: json!({"command":"printf y >> failed-effect.txt && exit 1","background":true}),
                 },
                 ProviderToolCall {
                     tool_call_id: "child-a".into(),
@@ -96,21 +55,17 @@ impl golutra_agent_llm::LlmProvider for MixedProvider {
 }
 
 #[tokio::test]
-async fn mixed_subagent_shell_browser_batch_preserves_scope_and_failed_results_without_reexecution()
-{
+async fn mixed_subagent_shell_batch_preserves_scope_and_failed_results_without_reexecution() {
     let _config = IsolatedGlobalMockProvider::install().await;
     let root = tempdir().unwrap();
     let host = RuntimeHost::ephemeral_for_cwd(root.path()).await.unwrap();
     let (task, _, control) = parent_fixture(&host).await;
-    let browser = Arc::new(MixedBrowser { calls: 0.into() });
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let observer = crate::background::HostedBackgroundObserver::new(&host, task.clone());
     let executor =
         golutra_agent_tools::ToolRuntime::new(WorkspacePolicy::new(root.path()).unwrap())
             .with_unrestricted_access(true)
             .with_process_supervisor(host.execution.process_supervisor.clone())
-            .with_external_backend(browser.clone())
-            .unwrap()
             .with_task_delegation_backend(Arc::new(
                 crate::delegation::RuntimeTaskDelegationBackend::new(Arc::downgrade(&host)),
             ))
@@ -139,7 +94,7 @@ async fn mixed_subagent_shell_browser_batch_preserves_scope_and_failed_results_w
                 output_schema: None,
                 touched_code: false,
                 contributors: vec![],
-                tools: vec!["shell".into(), "browser_run".into(), "subagent".into()],
+                tools: vec!["shell".into(), "subagent".into()],
             })
             .with_execution_mode(Some(golutra_agent_protocol::AgentExecutionMode::Open))
             .with_max_elapsed_ms(25_000),
@@ -158,12 +113,15 @@ async fn mixed_subagent_shell_browser_batch_preserves_scope_and_failed_results_w
         fs::read_to_string(root.path().join("effect.txt")).unwrap(),
         "x"
     );
-    assert_eq!(browser.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        fs::read_to_string(root.path().join("failed-effect.txt")).unwrap(),
+        "y"
+    );
     assert!(
         outcome
             .tool_reports
             .iter()
-            .any(|report| report.envelope.tool_name == "browser_run"
+            .any(|report| report.envelope.tool_name == "shell"
                 && report.envelope.status == golutra_agent_core::ToolResultStatus::Error)
     );
     let events = host

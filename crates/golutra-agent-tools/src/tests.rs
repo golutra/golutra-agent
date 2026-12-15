@@ -211,60 +211,6 @@ fn external_tool_capabilities_are_explicit_and_validated() {
     );
 }
 
-#[tokio::test]
-async fn browser_registration_preserves_existing_external_backend_dispatch() {
-    let workspace = tempdir().unwrap();
-    let browser = crate::browser::EgoBrowserBackend::new(
-        crate::browser::EgoBrowserConfig {
-            executable: workspace.path().join("missing-ego"),
-            sdk_path: None,
-        },
-        workspace.path(),
-        &workspace.path().join("state"),
-        true,
-    )
-    .unwrap();
-    let runtime = executor(workspace.path())
-        .with_unrestricted_access(true)
-        .with_external_backend(Arc::new(FakeExternalBackend::successful(Duration::ZERO)))
-        .unwrap()
-        .with_external_backend(Arc::new(browser))
-        .unwrap();
-    assert_eq!(
-        runtime
-            .registry()
-            .provider_contracts()
-            .iter()
-            .filter(|contract| contract.tool_name.starts_with("browser_"))
-            .count(),
-        6
-    );
-    assert!(
-        !ToolRegistry::p0_default()
-            .provider_contracts()
-            .iter()
-            .any(|contract| contract.tool_name.starts_with("browser_"))
-    );
-    let call = request("mcp__fixture__echo", json!({}));
-    let report = runtime
-        .execute(call, CancellationToken::new())
-        .await
-        .unwrap();
-    assert_eq!(report.envelope.status, ToolResultStatus::Ok);
-    assert_eq!(report.envelope.summary, "external response");
-    let report = runtime
-        .execute(
-            request("browser_status", json!({})),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        report.envelope.structured_facts["code"],
-        "browser_unavailable"
-    );
-}
-
 #[test]
 fn replay_contracts_register_without_a_live_external_backend() {
     let workspace = tempdir().expect("workspace");
@@ -354,10 +300,12 @@ impl TaskDelegationBackend for FakeTaskDelegationBackend {
 }
 
 #[tokio::test]
-async fn removed_web_search_is_unregistered_even_with_network_access() {
+async fn removed_web_tools_are_unregistered_even_with_network_access() {
     let workspace = tempdir().expect("workspace");
     let executor = executor(workspace.path()).with_network_access(true);
     for tool_name in ["web_search", "golutra_agent_web_search"] {
+        assert!(!is_provider_tool(tool_name));
+        assert!(executor.registry().contract(tool_name).is_none());
         let result = executor
             .execute(
                 request(tool_name, json!({"query": "Rust documentation"})),
@@ -934,8 +882,8 @@ async fn enclosing_deadline_bounds_external_tools_and_reports_timeout() {
 async fn expired_deadline_never_polls_ready_preparation_or_execution() {
     let polls = std::sync::atomic::AtomicUsize::new(0);
     let cancellation = CancellationToken::new();
-    for _ in 0..128 {
-        let expired = tokio::time::Instant::now();
+    for elapsed_ms in 0..128 {
+        let expired = tokio::time::Instant::now() - Duration::from_millis(elapsed_ms);
         let preparation = async { polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) };
         assert!(matches!(
             await_preparation_operation(preparation, &cancellation, Some(expired)).await,
@@ -1758,72 +1706,6 @@ fn model_visible_tool_result_keeps_clipping_truth_for_unusual_facts() {
                 .as_str()
                 .is_some_and(|value| !value.is_empty())
         );
-    }
-}
-
-#[test]
-fn browser_projection_preserves_control_state_before_large_page_payloads() {
-    let controls = json!({
-        "backend":"ego", "phase":"outcome_unknown", "code":"browser_outcome_unknown",
-        "outcome_unknown":true, "automatic_retry":false, "requires_reload":true,
-        "browser_backend":"chrome", "resolved_backend":"ego", "active_backend":"ego",
-        "next_backend":"chrome", "switch_pending":true, "selection_scope":"session",
-        "next_action":{"tool":"browser_run","arguments":{"observation":"snapshot"}},
-    });
-    let mut facts = controls.clone();
-    for index in 0..64 {
-        facts[format!("a_page_data_{index:02}")] = json!("字".repeat(1024));
-    }
-    for tool in ["browser_run", "browser_status", "browser_config"] {
-        let envelope = projection_envelope(
-            tool,
-            ToolResultStatus::Error,
-            "Inspect state before retrying",
-            facts.clone(),
-            None,
-        );
-        for budget in [1024, 2048, MAX_MODEL_TOOL_RESULT_BYTES] {
-            let serialized = model_visible_tool_result_with_limit(&envelope, budget);
-            let (projection, _) = parse_model_visible_tool_result(&serialized);
-            assert!(serialized.len() <= budget);
-            for (key, value) in controls.as_object().unwrap() {
-                assert_eq!(
-                    projection["structured_facts"][key], *value,
-                    "{tool} at {budget}: {key}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn long_browser_diagnostic_preserves_control_facts_with_a_small_budget() {
-    let controls = json!({
-        "backend":"ego", "phase":"outcome_unknown", "code":"browser_outcome_unknown",
-        "outcome_unknown":true, "automatic_retry":false, "requires_reload":true,
-        "browser_backend":"chrome", "resolved_backend":"ego", "active_backend":"ego",
-        "next_backend":"chrome", "switch_pending":true, "selection_scope":"session",
-        "next_action":{"tool":"browser_run","arguments":{"observation":"snapshot"}},
-    });
-    for summary in ["长诊断".repeat(4096), "quoted \"message\"\n".repeat(4096)] {
-        let envelope = projection_envelope(
-            "browser_run",
-            ToolResultStatus::Error,
-            &summary,
-            controls.clone(),
-            None,
-        );
-        let serialized = model_visible_tool_result_with_limit(&envelope, 1024);
-        let (projection, _) = parse_model_visible_tool_result(&serialized);
-        assert!(serialized.len() <= 1024);
-        assert!(
-            projection["summary"]
-                .as_str()
-                .is_some_and(|text| !text.is_empty())
-        );
-        for (key, value) in controls.as_object().unwrap() {
-            assert_eq!(projection["structured_facts"][key], *value, "{key}");
-        }
     }
 }
 

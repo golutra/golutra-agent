@@ -371,10 +371,10 @@
   },
   "validation": {
     "rust": {
-      "passed": 2366,
+      "passed": 2358,
       "failed": 0,
-      "ignored": 11,
-      "targets": 59,
+      "ignored": 5,
+      "targets": 53,
       "logs": [
         "final-client-tests.log",
         "final-other-targets.log"
@@ -499,14 +499,6 @@
       "target": "unittests src/main.rs (target/debug/deps/golutra_agent-a8516b9da4955a34)",
       "status": "ok",
       "passed": 27,
-      "failed": 0,
-      "ignored": 0
-    },
-    {
-      "source": "final-other-targets.log",
-      "target": "tests/browser_process.rs (target/debug/deps/browser_process-5311bddb24e76642)",
-      "status": "ok",
-      "passed": 8,
       "failed": 0,
       "ignored": 0
     },
@@ -805,46 +797,6 @@
       "passed": 273,
       "failed": 0,
       "ignored": 1
-    },
-    {
-      "source": "final-other-targets.log",
-      "target": "tests/background_browser_live.rs (target/debug/deps/background_browser_live-f65556acfe4593c7)",
-      "status": "ok",
-      "passed": 0,
-      "failed": 0,
-      "ignored": 3
-    },
-    {
-      "source": "final-other-targets.log",
-      "target": "tests/chrome_browser_live.rs (target/debug/deps/chrome_browser_live-51a278b4612cffc6)",
-      "status": "ok",
-      "passed": 0,
-      "failed": 0,
-      "ignored": 1
-    },
-    {
-      "source": "final-other-targets.log",
-      "target": "tests/ego_browser_live.rs (target/debug/deps/ego_browser_live-a22acc55ec9991dd)",
-      "status": "ok",
-      "passed": 0,
-      "failed": 0,
-      "ignored": 1
-    },
-    {
-      "source": "final-other-targets.log",
-      "target": "tests/opencli_browser_live.rs (target/debug/deps/opencli_browser_live-32ae2d81bfa7458a)",
-      "status": "ok",
-      "passed": 0,
-      "failed": 0,
-      "ignored": 1
-    },
-    {
-      "source": "final-other-targets.log",
-      "target": "unittests examples/chrome_fixture_host.rs (target/debug/examples/chrome_fixture_host-ddfac749dd7603b3)",
-      "status": "ok",
-      "passed": 0,
-      "failed": 0,
-      "ignored": 0
     },
     {
       "source": "final-other-targets.log",

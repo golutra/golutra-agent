@@ -662,6 +662,25 @@ mod tests {
     }
 
     #[test]
+    fn property_restore_is_bounded_and_idempotent_after_resize() {
+        for size in [
+            Size::new(1, 1),
+            Size::new(40, 8),
+            Size::new(80, 24),
+            Size::new(200, 80),
+        ] {
+            for height in [0, 1, 12, 120] {
+                for y in [0, 1, 23, 90] {
+                    let rect = restored_inline_viewport(Some(Rect::new(0, y, 120, height)), size);
+                    assert!(rect.width > 0 && rect.height > 0);
+                    assert!(rect.right() <= size.width && rect.bottom() <= size.height);
+                    assert_eq!(restored_inline_viewport(Some(rect), size), rect);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn restoring_inline_viewport_does_not_append_blank_lines() {
         let mut terminal =
             crate::managed_terminal::Terminal::new(TestBackend::new(80, 24)).unwrap();

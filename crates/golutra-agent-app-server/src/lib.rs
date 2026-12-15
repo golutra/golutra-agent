@@ -51,6 +51,20 @@ use attachment_registry::{
 };
 use transport_security::TransportAuth;
 
+// IPC 和标准输入都要在解析前限制内存。多读一字节供调用方判断超限，保留下一帧。
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+    limit: usize,
+) -> std::io::Result<usize> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    line.clear();
+    reader
+        .take(limit.saturating_add(1) as u64)
+        .read_until(b'\n', line)
+        .await
+}
+
 #[derive(Debug, Clone)]
 pub struct AppState {
     inner: Arc<AppStateInner>,

@@ -20,6 +20,9 @@ use golutra_agent_store::RuntimeStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::export_fs::{
+    create_private_dir, export_io as bundle_io, set_owner_only_dir, sync_directory, sync_tree,
+};
 use super::{
     ClientError, DebugExportCoordinator, DebugExportReceipt, ObservedSession,
     RuntimeObservationCollector, RuntimeObservationSnapshot, RuntimeTransport, set_owner_only_file,
@@ -1262,11 +1265,6 @@ fn ensure_new_directory_destination(path: &Path, label: &str) -> Result<(), Clie
     }
 }
 
-fn create_private_dir(path: &Path) -> Result<(), ClientError> {
-    fs::create_dir_all(path).map_err(|error| bundle_io(path, error))?;
-    set_owner_only_dir(path)
-}
-
 fn write_json_file_with_mode<T: Serialize>(
     path: &Path,
     value: &T,
@@ -1350,58 +1348,6 @@ fn file_checksum(path: &Path) -> Result<String, ClientError> {
         hasher.update(&buffer[..count]);
     }
     Ok(format!("sha256:{:x}", hasher.finalize()))
-}
-
-#[cfg(unix)]
-fn set_owner_only_dir(path: &Path) -> Result<(), ClientError> {
-    use std::os::unix::fs::PermissionsExt;
-
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        .map_err(|error| bundle_io(path, error))
-}
-
-#[cfg(not(unix))]
-fn set_owner_only_dir(_path: &Path) -> Result<(), ClientError> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn sync_directory(path: &Path) -> Result<(), ClientError> {
-    File::open(path)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| bundle_io(path, error))
-}
-
-#[cfg(unix)]
-fn sync_tree(root: &Path) -> Result<(), ClientError> {
-    let mut directories = walkdir::WalkDir::new(root)
-        .follow_links(false)
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| ClientError::Io(format!("{}: {error}", root.display())))?
-        .into_iter()
-        .filter(|entry| entry.file_type().is_dir())
-        .map(|entry| entry.into_path())
-        .collect::<Vec<_>>();
-    directories.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
-    for directory in directories {
-        sync_directory(&directory)?;
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn sync_directory(_path: &Path) -> Result<(), ClientError> {
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn sync_tree(_root: &Path) -> Result<(), ClientError> {
-    Ok(())
-}
-
-fn bundle_io(path: &Path, error: std::io::Error) -> ClientError {
-    ClientError::Io(format!("{}: {error}", path.display()))
 }
 
 #[cfg(test)]

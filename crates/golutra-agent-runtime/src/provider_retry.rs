@@ -8,27 +8,15 @@ const BASE_BACKOFF_MS: u64 = 250;
 const MAX_BACKOFF_MS: u64 = 30_000;
 
 pub(crate) fn is_retryable(error: &ProviderError) -> bool {
-    // 明确的请求错误优先于消息关键词；不能因为 400 正文包含 stream 就重试。
-    if error
-        .http_status()
-        .is_some_and(|status| (400..500).contains(&status) && status != 429)
-    {
-        return false;
-    }
-    match error {
-        ProviderError::ConnectionFailed { .. }
-        | ProviderError::Unavailable { .. }
-        | ProviderError::RateLimited { .. }
-        | ProviderError::Timeout { .. } => true,
-        ProviderError::Failed { .. } => false,
-        ProviderError::WithMetadata { error, .. } => is_retryable(error),
-        ProviderError::Cancelled
-        | ProviderError::NotConfigured { .. }
-        | ProviderError::Malformed { .. } => false,
-    }
+    recovery_allowed(error, false)
 }
 
 pub(crate) fn fallback_eligible(error: &ProviderError) -> bool {
+    recovery_allowed(error, true)
+}
+
+// 两种恢复都受明确的客户端错误约束，只有未分类失败允许切换备用服务。
+fn recovery_allowed(error: &ProviderError, allow_unclassified: bool) -> bool {
     if error
         .http_status()
         .is_some_and(|status| (400..500).contains(&status) && status != 429)
@@ -37,11 +25,11 @@ pub(crate) fn fallback_eligible(error: &ProviderError) -> bool {
     }
     match error {
         ProviderError::ConnectionFailed { .. }
-        | ProviderError::Failed { .. }
         | ProviderError::Unavailable { .. }
         | ProviderError::RateLimited { .. }
         | ProviderError::Timeout { .. } => true,
-        ProviderError::WithMetadata { error, .. } => fallback_eligible(error),
+        ProviderError::Failed { .. } => allow_unclassified,
+        ProviderError::WithMetadata { error, .. } => recovery_allowed(error, allow_unclassified),
         ProviderError::Cancelled
         | ProviderError::NotConfigured { .. }
         | ProviderError::Malformed { .. } => false,
@@ -98,6 +86,55 @@ mod tests {
     use golutra_agent_llm::{ProviderError, ProviderErrorMetadata};
 
     use super::*;
+
+    #[test]
+    fn property_client_status_dominates_capacity_and_transport_hints() {
+        for status in 400..500 {
+            for interrupted in [false, true] {
+                let error = ProviderError::Unavailable {
+                    message: "at capacity".into(),
+                }
+                .with_metadata(ProviderErrorMetadata {
+                    http_status: Some(status),
+                    capacity_pressure: true,
+                    stream_interrupted: interrupted,
+                    ..Default::default()
+                });
+                assert_eq!(is_retryable(&error), status == 429);
+                assert_eq!(fallback_eligible(&error), status == 429);
+                assert_eq!(
+                    transport_fallback_eligible(&error),
+                    status == 429 && interrupted
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn property_server_delay_precedes_every_jitter_bucket() {
+        for delay in [
+            Duration::ZERO,
+            Duration::from_millis(1),
+            Duration::from_secs(60),
+            Duration::MAX,
+        ] {
+            for capacity_pressure in [false, true] {
+                let error = ProviderError::Unavailable {
+                    message: "busy".into(),
+                }
+                .with_metadata(ProviderErrorMetadata {
+                    retry_after: Some(delay),
+                    capacity_pressure,
+                    ..Default::default()
+                });
+                for attempt in [0, 1, 2, 6, u32::MAX] {
+                    for seed in (0..21).chain([u64::MAX]) {
+                        assert_eq!(retry_delay(&error, attempt, seed), delay);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn explicit_bad_request_is_not_retried_or_fallen_back_by_message_keywords() {

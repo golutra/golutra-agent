@@ -87,6 +87,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn property_only_the_final_background_index_selects_light_mode() {
+        for foreground in ["", "0", "7", "15", "15;default", "unknown"] {
+            for index in 0..=255 {
+                let hint = format!("{foreground};{index}");
+                assert_eq!(light_background_hint(Some(&hint)), matches!(index, 7 | 15));
+            }
+        }
+    }
+
+    #[test]
     fn passive_background_hints_use_light_defaults_and_fall_back_to_dark() {
         for hint in ["0;7", "0;15", "0;default;15"] {
             assert!(light_background_hint(Some(hint)), "{hint}");

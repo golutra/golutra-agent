@@ -8,7 +8,10 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{
+        AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
+        BufReader,
+    },
     net::{UnixStream, unix::OwnedReadHalf},
     sync::mpsc,
 };
@@ -891,7 +894,9 @@ where
     R: AsyncBufRead + Unpin,
 {
     let mut line = Vec::new();
-    let read = read_bounded_line(reader, &mut line, MAX_IPC_FRAME_BYTES)
+    let read = reader
+        .take((MAX_IPC_FRAME_BYTES + 1) as u64)
+        .read_until(b'\n', &mut line)
         .await
         .map_err(|error| ClientError::Daemon(error.to_string()))?;
     if read == 0 {
@@ -905,37 +910,6 @@ where
         ));
     }
     serde_json::from_slice(&line).map_err(ClientError::Serialization)
-}
-
-async fn read_bounded_line<R>(
-    reader: &mut R,
-    line: &mut Vec<u8>,
-    limit: usize,
-) -> std::io::Result<usize>
-where
-    R: AsyncBufRead + Unpin,
-{
-    line.clear();
-    let mut read = 0_usize;
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            return Ok(read);
-        }
-        let remaining = limit.saturating_add(1).saturating_sub(line.len());
-        if remaining == 0 {
-            return Ok(read);
-        }
-        let available = &available[..available.len().min(remaining)];
-        let newline = available.iter().position(|byte| *byte == b'\n');
-        let consumed = newline.map_or(available.len(), |index| index.saturating_add(1));
-        line.extend_from_slice(&available[..consumed]);
-        reader.consume(consumed);
-        read = read.saturating_add(consumed);
-        if newline.is_some() || line.len() > limit {
-            return Ok(read);
-        }
-    }
 }
 
 fn decode_ipc_json<T: DeserializeOwned>(response: IpcResponse) -> Result<T, ClientError> {

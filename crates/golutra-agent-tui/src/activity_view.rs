@@ -49,7 +49,7 @@ pub(crate) fn activity_status_text(snapshot: ActivitySnapshot, width: usize) -> 
         if UnicodeWidthStr::width(compact.as_str()) <= width {
             return compact;
         }
-        return truncate_end(
+        return super::truncate_end_to_width(
             if snapshot.can_interrupt {
                 "• Retrying · esc"
             } else {
@@ -87,7 +87,9 @@ pub(crate) fn activity_status_text(snapshot: ActivitySnapshot, width: usize) -> 
         .iter()
         .find(|candidate| UnicodeWidthStr::width(candidate.as_str()) <= width)
         .cloned()
-        .unwrap_or_else(|| truncate_end(candidates.last().expect("status candidate"), width))
+        .unwrap_or_else(|| {
+            super::truncate_end_to_width(candidates.last().expect("status candidate"), width)
+        })
 }
 
 fn format_elapsed(seconds: u64) -> String {
@@ -111,29 +113,6 @@ fn format_rate(rate: f64) -> String {
     } else {
         format!("{rate:.1}")
     }
-}
-
-fn truncate_end(value: &str, width: usize) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    if UnicodeWidthStr::width(value) <= width {
-        return value.to_owned();
-    }
-    if width == 1 {
-        return "…".to_owned();
-    }
-    let mut result = String::new();
-    for character in value.chars() {
-        let mut candidate = result.clone();
-        candidate.push(character);
-        if UnicodeWidthStr::width(candidate.as_str()) + 1 > width {
-            break;
-        }
-        result.push(character);
-    }
-    result.push('…');
-    result
 }
 
 #[cfg(test)]

@@ -139,13 +139,13 @@ impl TuiRuntimeController {
         Ok(())
     }
 
-    pub(crate) async fn sync(&mut self, app: &mut TuiApp) -> miette::Result<bool> {
-        self.abort_interactive_refresh();
-        self.interactive_refresh_retry_at = None;
+    async fn sync_session(&mut self, app: &mut TuiApp, wait: bool) -> miette::Result<bool> {
         let mut changed = app.poll_handoff().await;
-        changed |= self.sync_refresh_binding(app) | app.poll_mention_completion();
-        changed |= app.poll_history_reload(true).await;
-        changed |= app.poll_session_load(&self.transport, true).await;
+        changed |= app.poll_mention_completion();
+        changed |= app.poll_history_reload(wait).await;
+        changed |= app.poll_session_load(&self.transport, wait).await;
+        // 接收已准备好的会话会切换身份。先更新绑定，再订阅并启动新投影。
+        changed |= self.sync_refresh_binding(app);
         if app.history_load_requested {
             app.load_older_history(&self.transport).await?;
             changed = true;
@@ -156,13 +156,22 @@ impl TuiRuntimeController {
                 app.load_recent_history(&self.transport).await?;
             }
             let subscription = subscribe(&self.transport, app).await?;
-            app.refresh(&self.transport).await?;
+            if wait {
+                app.refresh(&self.transport).await?;
+                self.refresh_pending = false;
+            }
             self.subscription = subscription;
             self.subscribed_session = app.session_id;
             self.subscribed_task = app.task_id;
-            self.refresh_pending = false;
             changed = true;
         }
+        Ok(changed)
+    }
+
+    pub(crate) async fn sync(&mut self, app: &mut TuiApp) -> miette::Result<bool> {
+        self.abort_interactive_refresh();
+        self.interactive_refresh_retry_at = None;
+        let mut changed = self.sync_session(app, true).await?;
 
         let mut reconnect_subscription = false;
         loop {
@@ -197,7 +206,6 @@ impl TuiRuntimeController {
         changed |= app.poll_auth_model_discovery().await;
         changed |= app.poll_auth_protocol_detection().await;
         app.poll_export_operation().await;
-        changed |= app.poll_browser_connection().await;
         let recovered = app.poll_pending_recovery(&self.transport).await?;
         Ok(changed
             || details_changed
@@ -209,25 +217,7 @@ impl TuiRuntimeController {
     /// Synchronize the real terminal UI without awaiting projection/provider/debug I/O.
     /// The offscreen driver uses `sync` because each request needs a fully reconciled snapshot.
     pub(crate) async fn sync_interactive(&mut self, app: &mut TuiApp) -> miette::Result<bool> {
-        let mut changed = app.poll_handoff().await;
-        changed |= self.sync_refresh_binding(app) | app.poll_mention_completion();
-        changed |= app.poll_history_reload(false).await;
-        changed |= app.poll_session_load(&self.transport, false).await;
-        if app.history_load_requested {
-            app.load_older_history(&self.transport).await?;
-            changed = true;
-        }
-        if app.session_id != self.subscribed_session || app.task_id != self.subscribed_task {
-            self.pending_events.clear();
-            if app.prepared_session_history.take() != Some(app.session_id) {
-                app.load_recent_history(&self.transport).await?;
-            }
-            let subscription = subscribe(&self.transport, app).await?;
-            self.subscription = subscription;
-            self.subscribed_session = app.session_id;
-            self.subscribed_task = app.task_id;
-            changed = true;
-        }
+        let mut changed = self.sync_session(app, false).await?;
 
         changed |= self.poll_interactive_refresh(app).await?;
 
@@ -266,7 +256,6 @@ impl TuiRuntimeController {
         changed |= app.poll_auth_model_discovery().await;
         changed |= app.poll_auth_protocol_detection().await;
         app.poll_export_operation().await;
-        changed |= app.poll_browser_connection().await;
         let recovered = app.poll_pending_recovery(&self.transport).await?;
         Ok(changed
             || details_changed
@@ -781,5 +770,58 @@ mod tests {
             .expect("debug refresh scheduled");
         assert!(refresh.binding.debug_mode);
         assert_eq!(refresh.binding, controller.refresh_binding);
+    }
+
+    #[tokio::test]
+    async fn property_resume_rebinds_refresh_in_the_same_sync() {
+        for interactive in [true, false] {
+            for pending in [true, false] {
+                let transport = RuntimeTransport::in_memory().await.unwrap();
+                let target = ThreadId::new();
+                let session = SessionId::new();
+                let ack = transport
+                    .send_command(crate::session_command(
+                        session,
+                        crate::SessionCommandKind::Create,
+                        json!({"_thread_id": target, "prompt": "target"}),
+                    ))
+                    .await
+                    .unwrap();
+                assert!(ack.accepted);
+                let mut app = TuiApp::new(
+                    transport.default_thread_id(),
+                    transport.default_session_id(),
+                    None,
+                    false,
+                    "ready (mock)".to_owned(),
+                    None,
+                );
+                let mut controller = TuiRuntimeController::attach(&mut app, transport.clone())
+                    .await
+                    .unwrap();
+                app.start_session_resume(&transport, target);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while app.session_load.is_some() {
+                        if pending {
+                            controller.request_full_refresh();
+                        }
+                        if interactive {
+                            controller.sync_interactive(&mut app).await.unwrap();
+                        } else {
+                            controller.sync(&mut app).await.unwrap();
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(app.session_id, session, "{}", app.status_message);
+                assert_eq!(controller.refresh_binding, app.runtime_refresh_binding());
+                assert_eq!(controller.subscribed_session, session);
+                if let Some(refresh) = &controller.interactive_refresh {
+                    assert_eq!(refresh.binding, controller.refresh_binding);
+                }
+            }
+        }
     }
 }

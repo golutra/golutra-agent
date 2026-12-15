@@ -162,6 +162,7 @@ mod event_codec;
 mod evolution;
 mod execution;
 mod execution_trace;
+mod export_fs;
 mod external_evaluation;
 mod file_identity;
 mod governance;

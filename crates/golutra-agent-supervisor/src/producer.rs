@@ -437,11 +437,9 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     // Linux sets PF_EXITING before the task state visible in /proc changes to zombie.
     const LINUX_PROCESS_FLAG_EXITING: u64 = 0x0000_0004;
 
-    #[cfg(target_os = "linux")]
     fn linux_process_is_running(stat: &str) -> bool {
         let Some(command_end) = stat.rfind(')') else {
             return true;
@@ -564,7 +562,19 @@ mod tests {
         assert!(!process_is_running(Pid::from_raw(child_pid)));
     }
 
-    #[cfg(target_os = "linux")]
+    #[test]
+    fn property_linux_exit_detection_ignores_command_and_unrelated_flags() {
+        for command in ["sleep", "a b", "a) R 1 (b)"] {
+            for state in ["S", "R", "Z", "X", "D"] {
+                for flags in (0..64).chain([4194304, 4195340, u64::MAX]) {
+                    let stat = format!("45 ({command}) {state} 1 44 1 0 -1 {flags}");
+                    let expected = !matches!(state, "Z" | "X") && flags & 4 == 0;
+                    assert_eq!(linux_process_is_running(&stat), expected, "{stat}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn linux_process_state_treats_exit_in_progress_as_stopped() {
         assert!(linux_process_is_running(

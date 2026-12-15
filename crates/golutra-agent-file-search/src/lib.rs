@@ -598,6 +598,42 @@ mod tests {
     }
 
     #[test]
+    fn property_missing_rg_finds_exact_literal_lines_in_path_order() {
+        let workspace = tempdir().unwrap();
+        let search = FileSearch::new(WorkspacePolicy::new(workspace.path()).unwrap());
+        let missing = workspace.path().join("missing-rg-binary");
+        for needle in ["-x", "中文", "a.b", "[ok]"] {
+            for ending in ["\n", "\r\n", ""] {
+                let text = format!("no\n{needle}\nno\n{needle}{ending}");
+                for path in ["z.txt", "a.txt"] {
+                    fs::write(workspace.path().join(path), &text).unwrap();
+                }
+                let actual = search
+                    .search_with_program(
+                        &regex::escape(needle),
+                        Path::new("."),
+                        &AtomicBool::new(false),
+                        &missing,
+                    )
+                    .unwrap();
+                let mut expected = vec![];
+                for path in ["a.txt", "z.txt"] {
+                    for (i, line) in text.split_inclusive('\n').enumerate() {
+                        if line.contains(needle) {
+                            expected.push(SearchMatch {
+                                relative_path: path.into(),
+                                line_number: i as u64 + 1,
+                                line: line.into(),
+                            });
+                        }
+                    }
+                }
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
     fn searches_with_native_fallback_when_rg_is_unavailable() {
         let workspace = tempdir().expect("workspace");
         fs::write(workspace.path().join("README.md"), "hello\nworld\n").expect("readme");

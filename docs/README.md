@@ -13,8 +13,6 @@
 按需要选择入口：
 
 - 想升级到 4.0.1：看 [发布说明](releases/v4.0.1.md)，包括安装命令、容量重试与 Windows 修复；从旧版本升级时同时阅读 [4.0.0 的共享数据升级要求](releases/v4.0.0.md#data-compatibility)。
-- 想接入自己的 Ego 浏览器：看 [Ego 浏览器工具](ego-browser.md)，包括配置、会话恢复和真实浏览器验收。
-- 想连接浏览器：看 [Chrome/OpenCLI 与 Ego 原生接入](browser-connections.md)，包括 `/connect`、官方扩展安装、会话隔离和停止。
 - 想了解后台工具、静默结果队列与自动续跑：看 [后台任务](background-tasks.md)。
 - 想使用子代理的分页查看、消息排队、同会话续跑与统一后台交付：看 [子代理](subagents.md)、[实现及验证记录](subagent-validation-2026-11-17.md)；原始比较依据见 [Codex 对照审查](subagent-review-2026-11-16.md)。
 - 想看真实子代理制作游戏的并行效率和交付质量：看 [游戏任务并行/串行实测](subagent-game-benchmark-2026-11-17.md)，包含耗时、上游重试、用量完整性与真实浏览器结果。

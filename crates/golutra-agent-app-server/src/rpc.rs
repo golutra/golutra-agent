@@ -28,14 +28,14 @@ use golutra_agent_protocol::{
 };
 use serde_json::{Map, Value, json};
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter},
+    io::{AsyncWriteExt, BufReader, BufWriter},
     sync::Mutex,
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{AppError, AppState, ForkThreadRequest};
+use super::{AppError, AppState, ForkThreadRequest, read_bounded_line};
 
 const MAX_RPC_REPLAY_EVENTS: u32 = 512;
 
@@ -1344,37 +1344,6 @@ async fn send_ws_json_cancellable<T: serde::Serialize>(
     }
 }
 
-async fn read_bounded_line<R>(
-    reader: &mut R,
-    line: &mut Vec<u8>,
-    limit: usize,
-) -> std::io::Result<usize>
-where
-    R: AsyncBufRead + Unpin,
-{
-    line.clear();
-    let mut read = 0_usize;
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            return Ok(read);
-        }
-        let remaining = limit.saturating_add(1).saturating_sub(line.len());
-        if remaining == 0 {
-            return Ok(read);
-        }
-        let available = &available[..available.len().min(remaining)];
-        let newline = available.iter().position(|byte| *byte == b'\n');
-        let consumed = newline.map_or(available.len(), |index| index.saturating_add(1));
-        line.extend_from_slice(&available[..consumed]);
-        reader.consume(consumed);
-        read = read.saturating_add(consumed);
-        if newline.is_some() || line.len() > limit {
-            return Ok(read);
-        }
-    }
-}
-
 fn required_string<'a>(params: &'a Value, name: &str) -> Result<&'a str, RpcDispatchError> {
     params
         .get(name)
@@ -1990,6 +1959,37 @@ mod tests {
         assert_eq!(payload["steer"], true);
         assert_eq!(payload["_thread_id"], "thread-1");
         assert_eq!(payload["tool_profile"], "full");
+    }
+
+    #[tokio::test]
+    async fn property_bounded_read_preserves_the_unconsumed_suffix() {
+        use tokio::io::AsyncReadExt;
+        for input in [
+            b"".as_slice(),
+            b"\n",
+            b"abc\nxyz\n",
+            b"abc\r\n",
+            b"no newline",
+        ] {
+            for capacity in 1..=input.len() + 1 {
+                for limit in 0..=input.len() + 1 {
+                    let mut reader = BufReader::with_capacity(capacity, input);
+                    let mut line = vec![42];
+                    let n = read_bounded_line(&mut reader, &mut line, limit)
+                        .await
+                        .unwrap();
+                    let expected = input
+                        .split_inclusive(|&b| b == b'\n')
+                        .next()
+                        .unwrap_or_default();
+                    assert_eq!(n, expected.len().min(limit + 1));
+                    assert_eq!(line, &input[..n]);
+                    let mut rest = Vec::new();
+                    reader.read_to_end(&mut rest).await.unwrap();
+                    assert_eq!(rest, &input[n..]);
+                }
+            }
+        }
     }
 
     #[tokio::test]

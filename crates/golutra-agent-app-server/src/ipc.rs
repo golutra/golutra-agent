@@ -2,6 +2,8 @@
 use std::{collections::BTreeMap, io, sync::Arc, time::Duration};
 
 #[cfg(unix)]
+use super::read_bounded_line;
+#[cfg(unix)]
 use axum::{
     Router,
     body::Body,
@@ -15,7 +17,7 @@ use futures_util::StreamExt;
 use golutra_agent_protocol::{IpcHttpRequest, IpcHttpResponseFrame, MAX_WIRE_MESSAGE_BYTES};
 #[cfg(unix)]
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     sync::Semaphore,
 };
@@ -142,34 +144,6 @@ async fn handle_connection(stream: UnixStream, app: Router) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-async fn read_bounded_line<R>(reader: &mut R, line: &mut Vec<u8>, limit: usize) -> io::Result<usize>
-where
-    R: AsyncBufRead + Unpin,
-{
-    line.clear();
-    let mut read = 0_usize;
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            return Ok(read);
-        }
-        let remaining = limit.saturating_add(1).saturating_sub(line.len());
-        if remaining == 0 {
-            return Ok(read);
-        }
-        let available = &available[..available.len().min(remaining)];
-        let newline = available.iter().position(|byte| *byte == b'\n');
-        let consumed = newline.map_or(available.len(), |index| index.saturating_add(1));
-        line.extend_from_slice(&available[..consumed]);
-        reader.consume(consumed);
-        read = read.saturating_add(consumed);
-        if newline.is_some() || line.len() > limit {
-            return Ok(read);
-        }
-    }
-}
-
-#[cfg(unix)]
 fn axum_request(request: IpcHttpRequest) -> Result<Request<Body>, String> {
     if request.path.len() > 16 * 1024 {
         return Err("IPC request path is too long".to_owned());
@@ -264,6 +238,7 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+    use tokio::io::AsyncBufReadExt;
 
     #[tokio::test]
     async fn bounded_line_reader_accepts_a_newline_after_the_limit_bytes() {

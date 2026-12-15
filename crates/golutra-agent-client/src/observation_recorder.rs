@@ -173,20 +173,20 @@ impl Clone for ObservationSender {
 
 impl ObservationSender {
     pub(crate) fn send(&self, observation: RuntimeObservation) -> Result<(), ObservationSendError> {
-        let observation_bytes = estimate_observation_bytes(&observation);
+        let cost = observation_cost(&observation);
         let mut state = self.lock_state();
         if state.closed {
             return Err(ObservationSendError::Closed);
         }
         let result = if let Some(key) = live_key(&observation) {
-            self.push_live(&mut state, key, Box::new(observation), observation_bytes)
+            self.push_live(&mut state, key, Box::new(observation), cost)
         } else {
             self.push_lossless(
                 &mut state,
                 ObservationCommand::Event {
                     observation: Box::new(observation),
                     coalescing: CoalescingSummary::default(),
-                    bytes: observation_bytes,
+                    bytes: cost.total,
                 },
             )
         };
@@ -232,18 +232,16 @@ impl ObservationSender {
         state: &mut QueueState,
         key: LiveKey,
         observation: Box<RuntimeObservation>,
-        observation_bytes: usize,
+        cost: ObservationCost,
     ) -> Result<(), ObservationSendError> {
         if let Some(index) = state
             .pending_live
             .iter()
             .position(|pending| pending.key == key)
         {
-            let stream_kind_changed = state.pending_live.get(index).is_some_and(|pending| {
-                provider_stream_kinds_differ(&pending.observation, &observation)
-            });
-            if stream_kind_changed {
-                if !fits_limits(state, 1, observation_bytes) {
+            let current = &state.pending_live[index];
+            if provider_stream_kinds_differ(&current.observation, &observation) {
+                if !fits_limits(state, 1, cost.total) {
                     return Err(ObservationSendError::Overloaded);
                 }
                 let pending = state
@@ -256,26 +254,15 @@ impl ObservationSender {
                     key,
                     observation,
                     coalescing: CoalescingSummary::default(),
-                    bytes: observation_bytes,
+                    bytes: cost.total,
                 });
-                state.pending_live_bytes =
-                    state.pending_live_bytes.saturating_add(observation_bytes);
+                state.pending_live_bytes = state.pending_live_bytes.saturating_add(cost.total);
                 return Ok(());
             }
-            let current_bytes = state
-                .pending_live
-                .get(index)
-                .map_or(0, |pending| pending.bytes);
-            let lossless_stream_merge = state.pending_live.get(index).is_some_and(|pending| {
-                provider_stream_deltas_can_merge(&pending.observation, &observation)
-            });
-            let next_bytes = if lossless_stream_merge {
-                current_bytes.saturating_add(
-                    usize::try_from(live_event_bytes(&observation)).unwrap_or(usize::MAX),
-                )
-            } else {
-                observation_bytes
-            };
+            let current_bytes = current.bytes;
+            let next_bytes = cost
+                .append
+                .map_or(cost.total, |delta| current_bytes.saturating_add(delta));
             if !fits_limits(state, 0, next_bytes.saturating_sub(current_bytes)) {
                 return Err(ObservationSendError::Overloaded);
             }
@@ -287,7 +274,7 @@ impl ObservationSender {
                 .remove(index)
                 .expect("live observation index must remain valid");
             pending.coalescing.omitted_events = pending.coalescing.omitted_events.saturating_add(1);
-            if lossless_stream_merge {
+            if cost.append.is_some() {
                 merge_provider_stream_deltas(&mut pending.observation, *observation);
             } else {
                 let omitted_bytes = live_event_bytes(&pending.observation);
@@ -306,7 +293,7 @@ impl ObservationSender {
             return Ok(());
         }
 
-        if !fits_limits(state, 1, observation_bytes) {
+        if !fits_limits(state, 1, cost.total) {
             return Err(ObservationSendError::Overloaded);
         }
         if state.pending_live.len() >= state.limits.max_pending_live
@@ -319,9 +306,9 @@ impl ObservationSender {
             key,
             observation,
             coalescing: CoalescingSummary::default(),
-            bytes: observation_bytes,
+            bytes: cost.total,
         });
-        state.pending_live_bytes = state.pending_live_bytes.saturating_add(observation_bytes);
+        state.pending_live_bytes = state.pending_live_bytes.saturating_add(cost.total);
         Ok(())
     }
 
@@ -363,50 +350,10 @@ impl ObservationSender {
 }
 
 fn provider_stream_kinds_differ(current: &RuntimeObservation, next: &RuntimeObservation) -> bool {
-    let stream_kind = |observation: &RuntimeObservation| match observation {
-        RuntimeObservation::ProviderStreamed {
-            event: ProviderStreamEvent::TextDelta { .. },
-            ..
-        } => Some(0_u8),
-        RuntimeObservation::ProviderStreamed {
-            event: ProviderStreamEvent::ReasoningDelta { .. },
-            ..
-        } => Some(1_u8),
-        RuntimeObservation::ProviderStreamed {
-            event: ProviderStreamEvent::ToolCallDelta { .. },
-            ..
-        } => Some(2_u8),
-        _ => None,
-    };
-    matches!((stream_kind(current), stream_kind(next)), (Some(a), Some(b)) if a != b)
-}
-
-fn provider_stream_deltas_can_merge(
-    current: &RuntimeObservation,
-    next: &RuntimeObservation,
-) -> bool {
-    matches!(
-        (current, next),
-        (
-            RuntimeObservation::ProviderStreamed {
-                event: ProviderStreamEvent::TextDelta { .. },
-                ..
-            },
-            RuntimeObservation::ProviderStreamed {
-                event: ProviderStreamEvent::TextDelta { .. },
-                ..
-            }
-        ) | (
-            RuntimeObservation::ProviderStreamed {
-                event: ProviderStreamEvent::ReasoningDelta { .. },
-                ..
-            },
-            RuntimeObservation::ProviderStreamed {
-                event: ProviderStreamEvent::ReasoningDelta { .. },
-                ..
-            }
-        )
-    )
+    matches!((current, next), (
+        RuntimeObservation::ProviderStreamed { event: a, .. },
+        RuntimeObservation::ProviderStreamed { event: b, .. }
+    ) if std::mem::discriminant(a) != std::mem::discriminant(b))
 }
 
 fn merge_provider_stream_deltas(current: &mut RuntimeObservation, next: RuntimeObservation) {
@@ -540,7 +487,14 @@ fn command_bytes(command: &ObservationCommand) -> usize {
     }
 }
 
-fn estimate_observation_bytes(observation: &RuntimeObservation) -> usize {
+struct ObservationCost {
+    total: usize,
+    // 仅同类型文本增量可以追加。锁外一次计算转义后的净增长，不重复计入 JSON 引号。
+    append: Option<usize>,
+}
+
+fn observation_cost(observation: &RuntimeObservation) -> ObservationCost {
+    let mut append = None;
     let dynamic_bytes = match observation {
         RuntimeObservation::StepStarted(step) => structured_bytes(step),
         RuntimeObservation::StepCompleted(completion) => structured_bytes(&(
@@ -611,7 +565,25 @@ fn estimate_observation_bytes(observation: &RuntimeObservation) -> usize {
             provider_id,
             model_id,
             event,
-        } => streamed_observation_bytes(request_id, provider_id, model_id, event),
+        } => {
+            let event_bytes = match event {
+                ProviderStreamEvent::TextDelta { text }
+                | ProviderStreamEvent::ReasoningDelta { text } => {
+                    let encoded = json_string_bytes(text);
+                    append = Some(encoded - 2);
+                    encoded.saturating_add(32)
+                }
+                ProviderStreamEvent::ToolCallDelta {
+                    index,
+                    tool_call_id,
+                    tool_name,
+                } => json_string_bytes(&index.to_string())
+                    .saturating_add(tool_call_id.as_deref().map_or(4, json_string_bytes))
+                    .saturating_add(tool_name.as_deref().map_or(4, json_string_bytes))
+                    .saturating_add(64),
+            };
+            streamed_observation_bytes(request_id, provider_id, model_id, event_bytes)
+        }
         RuntimeObservation::ProviderCompleted {
             request_id,
             provider_id,
@@ -684,7 +656,10 @@ fn estimate_observation_bytes(observation: &RuntimeObservation) -> usize {
         }
         RuntimeObservation::UserStep(step) => structured_bytes(step),
     };
-    size_of::<RuntimeObservation>().saturating_add(dynamic_bytes)
+    ObservationCost {
+        total: size_of::<RuntimeObservation>().saturating_add(dynamic_bytes),
+        append,
+    }
 }
 
 // Provider deltas and tool progress are the only observations that can arrive
@@ -699,21 +674,8 @@ fn streamed_observation_bytes(
     request_id: &ProviderRequestId,
     provider_id: &str,
     model_id: &str,
-    event: &ProviderStreamEvent,
+    event_bytes: usize,
 ) -> usize {
-    let event_bytes = match event {
-        ProviderStreamEvent::TextDelta { text } | ProviderStreamEvent::ReasoningDelta { text } => {
-            json_string_bytes(text).saturating_add(32)
-        }
-        ProviderStreamEvent::ToolCallDelta {
-            index,
-            tool_call_id,
-            tool_name,
-        } => json_string_bytes(&index.to_string())
-            .saturating_add(tool_call_id.as_deref().map_or(4, json_string_bytes))
-            .saturating_add(tool_name.as_deref().map_or(4, json_string_bytes))
-            .saturating_add(64),
-    };
     size_of::<RuntimeObservation>()
         .saturating_add(LIVE_OBSERVATION_FIXED_OVERHEAD)
         .saturating_add(json_string_bytes(&request_id.to_string()))
@@ -973,8 +935,7 @@ mod tests {
         for text in ["plain", "中文\n\"\\", long_text.as_str()] {
             let observation = streamed_with_request(request_id, text);
             assert!(
-                estimate_observation_bytes(&observation)
-                    >= serialized_observation_bytes(&observation),
+                observation_cost(&observation).total >= serialized_observation_bytes(&observation),
                 "stream estimate must cover serialized observation"
             );
         }
@@ -989,7 +950,78 @@ mod tests {
             detail: Some("\u{0000}中文 detail".to_owned()),
             output_excerpt: Some("line\n\"\\".repeat(512)),
         });
-        assert!(estimate_observation_bytes(&progress) >= serialized_observation_bytes(&progress));
+        assert!(observation_cost(&progress).total >= serialized_observation_bytes(&progress));
+    }
+
+    #[tokio::test]
+    async fn property_stream_partition_preserves_text_and_byte_budget() {
+        for unit in ["a", "中文", "👩‍💻", "\0", "\n", "\"", "\\", "\u{001f}"] {
+            let input = unit.repeat(64);
+            for split in input.char_indices().map(|(i, _)| i).chain([input.len()]) {
+                let (sender, receiver) = channel();
+                let id = ProviderRequestId::new();
+                for part in [&input[..split], &input[split..]] {
+                    sender.send(streamed_with_request(id, part)).unwrap();
+                }
+                sender.close().unwrap();
+                let Some(ObservationCommand::Event {
+                    observation, bytes, ..
+                }) = receiver.next().await
+                else {
+                    panic!("missing stream");
+                };
+                assert!(
+                    matches!(&*observation, RuntimeObservation::ProviderStreamed {
+                    event: ProviderStreamEvent::TextDelta { text }, ..
+                } if text == &input)
+                );
+                assert_eq!(
+                    bytes,
+                    observation_cost(&observation).total,
+                    "{unit:?} at {split}"
+                );
+                assert!(receiver.next().await.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn property_escaped_overload_leaves_the_accepted_prefix_intact() {
+        for reasoning in [false, true] {
+            let id = ProviderRequestId::new();
+            let delta = |value: &str| {
+                let mut item = streamed_with_request(id, value);
+                if reasoning && let RuntimeObservation::ProviderStreamed { event, .. } = &mut item {
+                    *event = ProviderStreamEvent::ReasoningDelta { text: value.into() };
+                }
+                item
+            };
+            let limit = observation_cost(&delta("ok\0")).total;
+            for budget in [limit - 1, limit] {
+                let (sender, receiver) = channel_with_limits(QueueLimits {
+                    max_bytes: budget,
+                    max_commands: 1,
+                    max_pending_live: 1,
+                });
+                sender.send(delta("ok")).unwrap();
+                let result = sender.send(delta("\0"));
+                if budget < limit {
+                    assert_eq!(result, Err(ObservationSendError::Overloaded));
+                } else {
+                    result.unwrap();
+                }
+                sender.close().unwrap();
+                let Some(ObservationCommand::Event {
+                    observation, bytes, ..
+                }) = receiver.next().await
+                else {
+                    panic!("missing prefix")
+                };
+                assert_eq!(bytes, observation_cost(&observation).total);
+                assert_eq!(bytes, if budget < limit { limit - 6 } else { limit });
+                assert!(receiver.next().await.is_none());
+            }
+        }
     }
 
     #[tokio::test]
@@ -1352,7 +1384,7 @@ mod tests {
         }];
         let observation = RuntimeObservation::ToolCompleted(report);
 
-        assert!(estimate_observation_bytes(&observation) < MAX_PENDING_COMMAND_BYTES);
+        assert!(observation_cost(&observation).total < MAX_PENDING_COMMAND_BYTES);
         let (sender, receiver) = channel();
         sender.send(observation).expect("maximum terminal report");
         sender.close().expect("close");

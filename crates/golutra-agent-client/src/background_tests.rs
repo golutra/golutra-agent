@@ -212,21 +212,18 @@ async fn large_background_results_keep_full_artifact_and_bounded_inline_context(
 }
 
 #[tokio::test]
-async fn large_browser_result_keeps_recovery_facts_before_arbitrary_page_data() {
+async fn large_result_keeps_recovery_facts_before_arbitrary_output() {
     let host = RuntimeHost::in_memory().await.unwrap();
-    let (observer, mut request) = fixture(&host);
-    request.tool_name = "browser_run".into();
+    let (observer, request) = fixture(&host);
     observer.admit(&request).await.unwrap();
     let mut output = report(&request);
     output.envelope.status = ToolResultStatus::Error;
     output.envelope.structured_facts = json!({
-        "backend":"ego", "phase":"outcome_unknown", "code":"browser_outcome_unknown",
-        "outcome_unknown":true, "automatic_retry":false, "requires_reload":true,
-        "next_action":{"tool":"browser_run","arguments":{"observation":"snapshot"}},
+        "process_id":"fixture", "terminal":true, "exit_code":1,
+        "outcome_unknown":true, "automatic_retry":false, "output_lost":true,
     });
     for index in 0..64 {
-        output.envelope.structured_facts[format!("a_page_data_{index:02}")] =
-            json!("字".repeat(1024));
+        output.envelope.structured_facts[format!("a_output_{index:02}")] = json!("字".repeat(1024));
     }
     observer.complete(&request, &output).await.unwrap();
     let result = host
@@ -246,13 +243,12 @@ async fn large_browser_result_keeps_recovery_facts_before_arbitrary_page_data() 
             <= MAX_INLINE_FACT_BYTES
     );
     for key in [
-        "backend",
-        "phase",
-        "code",
+        "process_id",
+        "terminal",
+        "exit_code",
         "outcome_unknown",
         "automatic_retry",
-        "requires_reload",
-        "next_action",
+        "output_lost",
     ] {
         assert_eq!(
             result.output.structured_facts[key], output.envelope.structured_facts[key],
@@ -498,15 +494,14 @@ async fn cancelling_one_background_batch_keeps_the_next_batch_wakeable() {
 }
 
 #[tokio::test]
-async fn browser_handoff_retains_observation_without_automatic_wake() {
+async fn suppressed_batch_retains_observation_without_automatic_wake() {
     let host = RuntimeHost::in_memory().await.unwrap();
     let (observer, request) = fixture(&host);
     observer.admit(&request).await.unwrap();
     let mut output = report(&request);
     output.envelope.structured_facts = json!({"phase":"waiting_for_user"});
     output.envelope.status = ToolResultStatus::Blocked;
-    observer
-        .handoff(request.session_id, request.turn_id)
+    host.suppress_background_continuation(request.session_id)
         .await
         .unwrap();
     observer.complete(&request, &output).await.unwrap();

@@ -111,7 +111,8 @@ impl TurnPickerState {
 /// 按首次出现的时间排列用户 turn；更新正文不改变其历史位置。
 /// 同一个 turn 可能写入多个更新事件，最后一次非空 prompt 才是用户看到的内容。
 pub(crate) fn historical_turn_items(events: &[RuntimeEvent]) -> Vec<HistoricalTurnItem> {
-    let mut items = Vec::<(u64, HistoricalTurnItem)>::new();
+    let mut items = Vec::new();
+    let mut positions = HashMap::new();
     let mut ordered = events.iter().collect::<Vec<_>>();
     ordered.sort_by_key(|event| event.sequence_no);
     let mut previews = HashMap::<TurnId, Vec<HistoricalTurnPreview>>::new();
@@ -171,35 +172,29 @@ pub(crate) fn historical_turn_items(events: &[RuntimeEvent]) -> Vec<HistoricalTu
         else {
             continue;
         };
-        let item = HistoricalTurnItem {
-            turn_id,
-            prompt: prompt.to_owned(),
-            attachment_paths: event
-                .payload
-                .pointer("/payload/attachments")
-                .and_then(Value::as_array)
+        // 首次有效提示决定位置，预览只移动一次。后续编辑只覆盖显式给出的字段。
+        let index = *positions.entry(turn_id).or_insert_with(|| {
+            items.push(HistoricalTurnItem {
+                turn_id,
+                prompt: String::new(),
+                attachment_paths: Vec::new(),
+                preview: previews.remove(&turn_id).unwrap_or_default(),
+            });
+            items.len() - 1
+        });
+        let item = &mut items[index];
+        prompt.clone_into(&mut item.prompt);
+        if let Some(attachments) = event.payload.pointer("/payload/attachments") {
+            item.attachment_paths = attachments
+                .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(|attachment| attachment.get("path").and_then(Value::as_str))
                 .map(str::to_owned)
-                .collect(),
-            preview: previews.get(&turn_id).cloned().unwrap_or_default(),
-        };
-        if let Some((_, existing)) = items
-            .iter_mut()
-            .find(|(_, existing)| existing.turn_id == turn_id)
-        {
-            let mut item = item;
-            if event.payload.pointer("/payload/attachments").is_none() {
-                item.attachment_paths.clone_from(&existing.attachment_paths);
-            }
-            *existing = item;
-        } else {
-            items.push((event.sequence_no, item));
+                .collect();
         }
     }
-    items.sort_by_key(|(sequence, _)| *sequence);
-    items.into_iter().map(|(_, item)| item).collect()
+    items
 }
 
 fn event_turn_id(event: &RuntimeEvent) -> Option<TurnId> {

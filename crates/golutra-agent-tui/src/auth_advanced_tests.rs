@@ -52,14 +52,14 @@ async fn auth_advanced_enter_and_arrows_change_options_without_leaving_page() {
     for label in ["low", "medium", "high", "xhigh", "max", "ultra", "default"] {
         press(&mut app, &transport, KeyCode::Right).await;
         assert_eq!(
-            reasoning_effort_label(app.auth_dialog.as_ref().unwrap().reasoning_effort),
+            effort_label(app.auth_dialog.as_ref().unwrap().reasoning_effort),
             label
         );
     }
     for label in ["ultra", "max", "xhigh", "high", "medium", "low", "default"] {
         press(&mut app, &transport, KeyCode::Left).await;
         assert_eq!(
-            reasoning_effort_label(app.auth_dialog.as_ref().unwrap().reasoning_effort),
+            effort_label(app.auth_dialog.as_ref().unwrap().reasoning_effort),
             label
         );
     }

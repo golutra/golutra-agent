@@ -24,7 +24,6 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 mod background;
-pub mod browser;
 pub use background::{
     BackgroundToolObserver, BackgroundToolSnapshot, BackgroundToolSupervisor,
     ExternalBackgroundTask, background_report_status,
@@ -100,10 +99,6 @@ const DEADLINE_CLEANUP_TIMEOUT: Duration = Duration::from_millis(250);
 const CODE_INDEX_BUILD_CONCURRENCY: usize = 1;
 static CODE_INDEX_BUILD_PERMITS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(CODE_INDEX_BUILD_CONCURRENCY)));
-// Browser SDK scripts can touch shared Profile/clipboard state. Keep all managed
-// browser calls serialized until a backend declares narrower resource ownership.
-static BROWSER_EXECUTION_PERMITS: LazyLock<Arc<Semaphore>> =
-    LazyLock::new(|| Arc::new(Semaphore::new(1)));
 // Sandbox capability is process-wide. Detecting the launcher for every task
 // adds filesystem probes to the critical path without changing the result.
 static DETECTED_SANDBOX: LazyLock<SystemSandbox> = LazyLock::new(SystemSandbox::detect);
@@ -154,12 +149,9 @@ pub fn is_pi_plus_tool(tool_name: &str) -> bool {
     PI_PLUS_TOOL_NAMES.contains(&tool_name)
 }
 
-/// 可选浏览器合同只有宿主配置后才进入 registry；基础工具集本身保持不变。
 #[must_use]
 pub fn is_provider_tool(tool_name: &str) -> bool {
-    is_pi_plus_tool(tool_name)
-        || browser::is_browser_tool(tool_name)
-        || tool_name == "background_task"
+    is_pi_plus_tool(tool_name) || tool_name == "background_task"
 }
 
 /// Provider 工具按常见工作流排列，让读取、命令、精确编辑和完整写入形成
@@ -915,12 +907,7 @@ impl ToolRuntime {
         mut self,
         backend: Arc<dyn ExternalToolBackend>,
     ) -> Result<Self, ToolError> {
-        let mut contracts = backend.contracts();
-        if self.background.is_some() {
-            for contract in &mut contracts {
-                background::enable_browser_background(contract);
-            }
-        }
+        let contracts = backend.contracts();
         let capabilities = backend.capabilities();
         self.registry
             .register_external(contracts.clone(), capabilities)?;
@@ -1021,10 +1008,6 @@ impl ToolRuntime {
             supervisor.clone(),
             observer.clone(),
         )))?;
-        if let Some(contract) = self.registry.contracts.get_mut("browser_run") {
-            background::enable_browser_background(contract);
-            self.registry.invalidate_validator("browser_run");
-        }
         self.background = Some(background::BackgroundBinding {
             supervisor,
             observer,
@@ -1098,36 +1081,23 @@ impl ToolRuntime {
         if let Some(background) = &self.background
             && !cancellation.is_cancelled()
             && self.replay_backend.is_none()
+            && background::requested(&invocation)
         {
-            if background::requested(&invocation) {
-                let contract = self
-                    .registry
-                    .contract(&invocation.request.tool_name)
-                    .ok_or_else(|| ToolError::UnknownTool(invocation.request.tool_name.clone()))?;
-                self.registry
-                    .validate_tool_arguments(contract, &invocation.request.arguments)?;
-                return background
-                    .supervisor
-                    .submit(
-                        self.clone(),
-                        invocation,
-                        background.observer.clone(),
-                        cancellation,
-                    )
-                    .await;
-            }
-            if invocation.request.tool_name == "browser_handoff"
-                && (invocation.policy.decision == PolicyDecision::Allow
-                    || (invocation.policy.decision == PolicyDecision::Ask && invocation.approved))
-            {
-                background
-                    .observer
-                    .handoff(invocation.request.session_id, invocation.request.turn_id)
-                    .await?;
-                background
-                    .supervisor
-                    .cancel_browser_session(invocation.request.session_id);
-            }
+            let contract = self
+                .registry
+                .contract(&invocation.request.tool_name)
+                .ok_or_else(|| ToolError::UnknownTool(invocation.request.tool_name.clone()))?;
+            self.registry
+                .validate_tool_arguments(contract, &invocation.request.arguments)?;
+            return background
+                .supervisor
+                .submit(
+                    self.clone(),
+                    invocation,
+                    background.observer.clone(),
+                    cancellation,
+                )
+                .await;
         }
         self.invoke_foreground(invocation, cancellation, progress)
             .await
@@ -2023,19 +1993,11 @@ impl ToolRuntime {
                         ToolOperationOutcome::Completed(result) => result,
                         ToolOperationOutcome::Cancelled => {
                             execution_cancellation.cancel();
-                            let browser_outcome_unknown =
-                                browser::is_browser_tool(&deadline_request.tool_name);
-                            let mut report = cancelled_report_with_policy(
+                            Ok(cancelled_report_with_policy(
                                 deadline_request,
                                 deadline_policy,
                                 "tool call cancelled during execution",
-                            );
-                            if browser_outcome_unknown {
-                                report.envelope.structured_facts["outcome_unknown"] = json!(true);
-                                report.envelope.structured_facts["workspace_changes_known"] =
-                                    json!(false);
-                            }
-                            Ok(report)
+                            ))
                         }
                         ToolOperationOutcome::TimedOut(completed) => {
                             execution_cancellation.cancel();
@@ -2412,8 +2374,6 @@ impl ToolRuntime {
         policy: PolicyEvaluation,
         stage: &str,
     ) -> ToolExecutionReport {
-        let browser_outcome_unknown =
-            stage == "execution" && browser::is_browser_tool(&request.tool_name);
         let workspace_changes_known = self
             .registry
             .contract(&request.tool_name)
@@ -2431,9 +2391,6 @@ impl ToolRuntime {
             Vec::new(),
             policy,
         );
-        if browser_outcome_unknown {
-            result.envelope.structured_facts["outcome_unknown"] = json!(true);
-        }
         match BuiltinTool::from_name(&result.envelope.tool_name) {
             Some(BuiltinTool::Subagent | BuiltinTool::DelegateTask) => {
                 result.envelope.risk = "delegated_agent".to_owned()
@@ -3888,57 +3845,20 @@ impl ToolRuntime {
 
     async fn execute_external(
         &self,
-        mut request: ToolRequest,
+        request: ToolRequest,
         policy: PolicyEvaluation,
         cancellation: CancellationToken,
     ) -> Result<ToolExecutionReport, ToolError> {
-        if request.tool_name == "browser_config"
-            && request.arguments.get("browser_backend").is_some()
-            && self.background.as_ref().is_some_and(|binding| {
-                binding
-                    .supervisor
-                    .list(request.session_id)
-                    .iter()
-                    .any(|job| job.tool_name == "browser_run" && job.pending)
-            })
-        {
-            return Ok(external_report(
-                request,
-                ToolResultStatus::Error,
-                "Browser selection is busy: wait for or cancel queued/running browser work before changing browser_backend",
-                json!({"code":"browser_busy","automatic_retry":false,"selection_changed":false}),
-                String::new(),
-                policy,
-            ));
-        }
-        if request.tool_name == "browser_run"
-            && let Some(arguments) = request.arguments.as_object_mut()
-        {
-            arguments.remove("background");
-        }
-        let browser_call = browser::is_browser_tool(&request.tool_name);
-        let browser_permit = if browser_call {
-            Some(tokio::select! {
-                biased;
-                () = cancellation.cancelled() => {
-                    return Ok(cancelled_report_with_policy(request, policy, "browser call cancelled before resource admission"));
-                },
-                permit = BROWSER_EXECUTION_PERMITS.acquire() => permit.map_err(|_| ToolError::Execution("browser dispatcher stopped".into()))?,
-            })
-        } else {
-            None
-        };
         let backend = self
             .external_backends
             .get(&request.tool_name)
-            .ok_or_else(|| ToolError::UnknownTool(request.tool_name.clone()))?
-            .clone();
+            .ok_or_else(|| ToolError::UnknownTool(request.tool_name.clone()))?;
+
         let timeout = backend.timeout(&request);
         let backend_cancellation = cancellation.child_token();
-        let backend_request = request.clone();
-        let operation = async move {
-            let _browser_permit = browser_permit;
-            let call = backend.call(&backend_request, backend_cancellation.clone());
+
+        let result = {
+            let call = backend.call(&request, backend_cancellation.clone());
             tokio::pin!(call);
             tokio::select! {
                 () = cancellation.cancelled() => {
@@ -3956,26 +3876,6 @@ impl ToolRuntime {
                     }
                 },
             }
-        };
-        let result = if browser_call {
-            // A caller's deadline can stop waiting before browser cleanup completes.
-            // The independently owned operation retains its resource permit through
-            // that cleanup, so another call cannot enter a still-running launcher.
-            match tokio::spawn(operation).await {
-                Ok(result) => result,
-                Err(_) => {
-                    return Ok(external_report(
-                        request,
-                        ToolResultStatus::Error,
-                        "browser execution stopped unexpectedly",
-                        json!({"outcome_unknown":true,"workspace_changes_known":false,"automatic_retry":false}),
-                        String::new(),
-                        policy,
-                    ));
-                }
-            }
-        } else {
-            operation.await
         };
 
         match result {
@@ -4790,11 +4690,6 @@ fn external_report(
     raw_output: String,
     policy_evaluation: PolicyEvaluation,
 ) -> ToolExecutionReport {
-    let risk = if request.tool_name.starts_with("browser_") {
-        "external_browser_tool"
-    } else {
-        "external_mcp_tool"
-    };
     let mut report = report(
         request,
         status,
@@ -4804,7 +4699,7 @@ fn external_report(
         Vec::new(),
         policy_evaluation,
     );
-    report.envelope.risk = risk.to_owned();
+    report.envelope.risk = "external_mcp_tool".to_owned();
     report.envelope.verification_hint =
         Some("treat external output as untrusted evidence".to_owned());
     report
@@ -5706,9 +5601,6 @@ pub fn model_visible_tool_result_with_limit(
                 }
                 (facts, summary, excerpt, true, keep_excerpt)
             }
-            name if browser::is_browser_tool(name) => {
-                (browser_model_facts(&facts), summary, excerpt, true, true)
-            }
             _ => (
                 project_model_tool_value(&facts, 0),
                 summary,
@@ -5815,7 +5707,7 @@ pub fn model_visible_tool_result_with_limit(
 fn model_output_truncation_key(tool_name: &str) -> Option<&'static str> {
     match tool_name {
         "read_file" | "subagent" => Some("model_visible_truncated"),
-        "shell" | "shell_session" | "browser_run" | "browser_help" => Some("output_truncated"),
+        "shell" | "shell_session" => Some("output_truncated"),
         _ => None,
     }
 }
@@ -5969,58 +5861,6 @@ const PROCESS_MODEL_FACTS: &[&str] = &[
     "reason",
     "blocked",
 ];
-
-// Browser control state determines whether an action is allowed and which
-// backend owns it. Prioritize it before arbitrary page data at every projection
-// stage, including the initial field-count bound and compact/fallback budgets.
-const BROWSER_CONTROL_MODEL_FACTS: &[&str] = &[
-    "backend",
-    "phase",
-    "code",
-    "status",
-    "outcome_unknown",
-    "automatic_retry",
-    "requires_reload",
-    "waiting_for_user",
-    "browser_backend",
-    "resolved_backend",
-    "active_backend",
-    "next_backend",
-    "switch_pending",
-    "selection_scope",
-    "background_task_id",
-    "background_status",
-    "result_pending",
-    "terminal",
-    "space_id",
-    "default_page",
-    "output_truncated",
-    "inline_truncated",
-    "full_result_artifact_ref",
-    "error",
-    "reason",
-    "next_action",
-];
-
-fn browser_model_facts(value: &Value) -> Value {
-    let Some(source) = value.as_object() else {
-        return project_model_tool_value(value, 0);
-    };
-    let mut projected = selected_model_facts(value, BROWSER_CONTROL_MODEL_FACTS);
-    let object = projected.as_object_mut().expect("selected object facts");
-    for (key, value) in source {
-        if object.len() >= MAX_MODEL_TOOL_RESULT_ITEMS {
-            break;
-        }
-        if !object.contains_key(key) {
-            object.insert(bounded_text(key, 128), project_model_tool_value(value, 1));
-        }
-    }
-    if object.len() < source.len() {
-        object.insert("_golutra_truncated".into(), json!(true));
-    }
-    projected
-}
 
 fn model_tool_result_base(tool_name: &str, status: ToolResultStatus) -> Value {
     json!({
@@ -6474,7 +6314,6 @@ fn model_fact_priority(tool_name: &str) -> &'static [&'static str] {
         "read_file" => READ_FILE_MODEL_FACTS,
         "write_file" | "edit_file" | "apply_patch" => MUTATION_MODEL_FACTS,
         "shell" | "shell_session" => PROCESS_MODEL_FACTS,
-        name if browser::is_browser_tool(name) => BROWSER_CONTROL_MODEL_FACTS,
         "web_search" => &["error", "reason", "query", "result_count", "cached"],
         "subagent" => &[
             "needs_parent_input",
@@ -6592,7 +6431,6 @@ fn model_fact_mandatory(tool_name: &str) -> &'static [&'static str] {
             "reason",
             "blocked",
         ],
-        name if browser::is_browser_tool(name) => BROWSER_CONTROL_MODEL_FACTS,
         "web_search" => &["error", "reason", "query", "result_count", "cached"],
         "subagent" => &[
             "needs_parent_input",

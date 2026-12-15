@@ -671,6 +671,24 @@ mod tests {
     }
 
     #[test]
+    fn property_grapheme_edit_undo_and_redo_round_trip() {
+        for prefix in ["", "中文", "a\n", "👨‍👩‍👧"] {
+            for unit in ["a", "中", "👍🏽", "🇨🇳", "e\u{301}", "👩‍💻"] {
+                let mut input = ComposerInput::from_text(prefix);
+                input.insert_str(unit);
+                let original = input.snapshot();
+                input.delete_backward();
+                assert_eq!(input.text(), prefix);
+                assert!(input.undo());
+                assert_eq!(input.snapshot(), original);
+                assert!(input.redo());
+                assert_eq!(input.text(), prefix);
+                assert_eq!(input.cursor(), prefix.len());
+            }
+        }
+    }
+
+    #[test]
     fn edits_graphemes_without_splitting_emoji_or_combining_marks() {
         let mut input = ComposerInput::default();
         input.insert_str("a👍e\u{301}中");

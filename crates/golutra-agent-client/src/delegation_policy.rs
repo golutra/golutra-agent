@@ -195,33 +195,28 @@ impl DelegationBudget {
         if state.active_children >= self.max_active_children {
             return Err(DelegationLimit::ActiveChildren);
         }
-        if self.max_tokens.is_some_and(|max| {
-            state
-                .spent_output_tokens
-                .saturating_add(state.reserved_tokens)
-                .saturating_add(requested_tokens)
-                > max
-        }) {
+        // 逐项扣减，避免上限为 u64::MAX 时饱和加法把超额请求误判为刚好用完。
+        if let Some(max) = self.max_tokens
+            && max
+                .checked_sub(state.spent_output_tokens)
+                .and_then(|n| n.checked_sub(state.reserved_tokens))
+                .is_none_or(|remaining| requested_tokens > remaining)
+        {
             return Err(DelegationLimit::TokenBudget);
         }
-        let committed_cost = state
-            .spent_cost_microusd
-            .saturating_add(state.reserved_cost_microusd);
-        let requested_cost_microusd = match (self.max_cost_microusd, requested_cost_microusd) {
-            // Without a trusted estimate, reserve the entire remaining budget.
-            // This keeps admission fail-closed while still allowing one child
-            // to run instead of making cost budgets unusable in practice.
-            (Some(max_cost), None) => max_cost
-                .checked_sub(committed_cost)
-                .filter(|remaining| *remaining > 0)
-                .ok_or(DelegationLimit::CostBudget)?,
-            (Some(max_cost), Some(requested)) => {
-                if committed_cost.saturating_add(requested) > max_cost {
-                    return Err(DelegationLimit::CostBudget);
-                }
-                requested
+        let requested_cost_microusd = if let Some(max) = self.max_cost_microusd {
+            let remaining = max
+                .checked_sub(state.spent_cost_microusd)
+                .and_then(|n| n.checked_sub(state.reserved_cost_microusd))
+                .ok_or(DelegationLimit::CostBudget)?;
+            // 未知成本独占剩余额度，明确为零的请求仍可在余额为零时准入。
+            match requested_cost_microusd {
+                Some(cost) if cost <= remaining => cost,
+                None if remaining > 0 => remaining,
+                _ => return Err(DelegationLimit::CostBudget),
             }
-            (None, requested) => requested.unwrap_or_default(),
+        } else {
+            requested_cost_microusd.unwrap_or_default()
         };
         state.active_children = state.active_children.saturating_add(1);
         state.started_children = state.started_children.saturating_add(1);
@@ -1153,6 +1148,57 @@ mod tests {
             ),
             Err(DelegationLimit::CostBudget)
         ));
+    }
+
+    #[test]
+    fn property_budget_admission_matches_wide_arithmetic() {
+        let token = CancellationToken::new();
+        for max in [1, 10, u64::MAX - 1, u64::MAX] {
+            for first in [0, 1, max / 2, max] {
+                for next in [0, 1, max / 2, max] {
+                    let budget = DelegationBudget::configured(None, Some(max), token.clone(), 2);
+                    let lease = budget.reserve(1, Some(first), &token).unwrap();
+                    let before = budget.snapshot();
+                    let result = budget.reserve(1, Some(next), &token);
+                    let fits = u128::from(first) + u128::from(next) <= u128::from(max);
+                    assert_eq!(result.is_ok(), fits, "{first} + {next} under {max}");
+                    if !fits {
+                        assert!(matches!(result, Err(DelegationLimit::CostBudget)));
+                        assert_eq!(budget.snapshot(), before);
+                    }
+                    lease.finish(3, Some(first), Some(1));
+                    lease.finish(7, Some(0), None);
+                    drop(lease);
+                    drop(result);
+                    let state = budget.snapshot();
+                    assert_eq!(state["active_children"], 0);
+                    assert_eq!(state["reserved_cost_microusd"], 0);
+                    assert_eq!(
+                        state["spent_cost_microusd"],
+                        if fits { first + next } else { first }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn property_output_reservation_cannot_wrap_past_the_limit() {
+        let token = CancellationToken::new();
+        for spent in [0, 1, u64::MAX - 1, u64::MAX] {
+            for requested in [1, 2, MAX_DELEGATED_TOKEN_BUDGET] {
+                let mut budget = DelegationBudget::configured(None, None, token.clone(), 2);
+                let inner = Arc::get_mut(&mut budget).unwrap();
+                inner.max_tokens = Some(u64::MAX);
+                inner.state.get_mut().unwrap().spent_output_tokens = spent;
+                let result = budget.reserve(requested, None, &token);
+                assert_eq!(
+                    result.is_ok(),
+                    spent.checked_add(requested).is_some(),
+                    "{spent} + {requested}"
+                );
+            }
+        }
     }
 
     #[test]

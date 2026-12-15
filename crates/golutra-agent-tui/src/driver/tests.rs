@@ -148,6 +148,38 @@ fn terminal_event(sequence_no: u64, task_id: TaskId, turn_id: TurnId) -> Runtime
 }
 
 #[test]
+fn property_terminal_wait_is_scoped_by_task_turn_and_sequence() {
+    let task = TaskId::new();
+    let turn = TurnId::new();
+    for cutoff in [0, 1, 42, u64::MAX] {
+        let anchor = SubmissionAnchor {
+            command_id: CommandId::new(),
+            after_sequence_no: Some(cutoff),
+            task_id: Some(task),
+            turn_id: Some(turn),
+        };
+        for sequence in [cutoff.saturating_sub(1), cutoff, cutoff.saturating_add(1)] {
+            for task_id in [task, TaskId::new()] {
+                for turn_id in [turn, TurnId::new()] {
+                    let mut app = test_app(None, None);
+                    app.events.push(terminal_event(sequence, task_id, turn_id));
+                    let facts = WaitFacts::from_app(&app);
+                    let matches = task == task_id && sequence > cutoff;
+                    assert_eq!(
+                        facts.condition_met(&WaitCondition::TaskTerminal, Some(anchor)),
+                        matches
+                    );
+                    assert_eq!(
+                        facts.condition_met(&WaitCondition::TurnTerminal, Some(anchor)),
+                        matches && turn == turn_id
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn submission_anchor_excludes_previous_and_foreign_terminal_events() {
     let task_id = TaskId::new();
     let turn_id = TurnId::new();
@@ -341,12 +373,12 @@ fn driver_rejects_session_switching_slash_commands() {
         "/fork 019f79f6-c084-7210-a891-a12832a20f14",
         "/agents open reviewer",
     ] {
-        let error = ensure_session_binding_is_immutable(command)
-            .expect_err("session switch must be rejected");
+        let error =
+            validate_composer_binding(None, command).expect_err("session switch must be rejected");
         assert_eq!(driver_error_code(&error), "session_binding_immutable");
     }
-    assert!(ensure_session_binding_is_immutable("/status").is_ok());
-    assert!(ensure_session_binding_is_immutable("regular prompt").is_ok());
+    assert!(validate_composer_binding(None, "/status").is_ok());
+    assert!(validate_composer_binding(None, "regular prompt").is_ok());
 }
 
 #[test]
@@ -374,10 +406,13 @@ fn explicit_task_binding_is_read_only_for_prompts() {
     assert!(ensure_driver_binding_allows_key(app.task_id, &app, &DriverKey::Tab).is_ok());
 
     let task_id = Some(TaskId::new());
-    assert!(ensure_task_binding_allows_slash(task_id, "/status").is_ok());
-    assert!(ensure_task_binding_allows_slash(task_id, "/debug").is_ok());
+    let check = |text| {
+        ensure_task_binding_allows_slash(task_id, &parse_driver_slash_command(text).unwrap())
+    };
+    assert!(check("/status").is_ok());
+    assert!(check("/debug").is_ok());
     for command in ["/agents", "/agents page 32", "/agents show reviewer"] {
-        assert!(ensure_task_binding_allows_slash(task_id, command).is_ok());
+        assert!(check(command).is_ok());
     }
     for command in [
         "/abort",
@@ -389,8 +424,7 @@ fn explicit_task_binding_is_read_only_for_prompts() {
         "/agents continue reviewer task",
         "/agents open reviewer",
     ] {
-        let error = ensure_task_binding_allows_slash(task_id, command)
-            .expect_err("task-bound slash control must be rejected");
+        let error = check(command).expect_err("task-bound slash control must be rejected");
         assert_eq!(driver_error_code(&error), "task_binding_read_only");
     }
     assert!(
@@ -568,10 +602,35 @@ fn driver_binding_preflight_rejects_mutating_mouse_activations() {
 }
 
 #[test]
+fn property_path_prompts_are_never_driver_commands() {
+    for prefix in ["", "help", "debug", "auth", "new", "x-9"] {
+        for separator in ["/", ".", "_", ":", "\\", "文", "👩‍💻"] {
+            for suffix in ["file", "x /help", "dir file", "a\nb"] {
+                let input = format!("  /{prefix}{separator}{suffix}  ");
+                assert_eq!(
+                    parse_slash_input(&input),
+                    SlashInput::Prompt(input.trim().into())
+                );
+                assert!(golutra_agent_tui::slash_command_candidates(&input).is_empty());
+                assert!(validate_composer_binding(None, &input).is_ok());
+                assert_eq!(
+                    driver_error_code(
+                        &validate_composer_binding(Some(TaskId::new()), &input).unwrap_err()
+                    ),
+                    "task_binding_read_only"
+                );
+                let error = parse_driver_slash_command(&input).unwrap_err();
+                assert!(error.to_string().starts_with("invalid_slash_command:"));
+            }
+        }
+    }
+}
+
+#[test]
 fn slash_validation_rejects_malformed_commands() {
-    assert!(ensure_slash_input_is_valid("/status").is_ok());
-    assert!(ensure_slash_input_is_valid("/tmp/build.log").is_ok());
-    let error = ensure_slash_input_is_valid("/does-not-exist")
+    assert!(validate_composer_binding(None, "/status").is_ok());
+    assert!(validate_composer_binding(None, "/tmp/build.log").is_ok());
+    let error = validate_composer_binding(None, "/does-not-exist")
         .expect_err("unknown slash command must be rejected");
     assert_eq!(driver_error_code(&error), "invalid_slash_command");
 
@@ -654,6 +713,40 @@ fn accumulated_driver_input_is_bounded() {
 }
 
 #[test]
+fn property_evaluation_requires_every_queued_job_to_settle() {
+    let task = TaskId::new();
+    let turn = TurnId::new();
+    for mask in 0u64..27 {
+        let mut app = test_app(None, None);
+        let mut done = true;
+        for i in 0..3 {
+            let mut queued = terminal_event(1 + i, task, turn);
+            queued.event_type = RuntimeEventType::PostTaskJobQueued;
+            queued.payload = json!({"job":{"job_id":format!("job-{i}")}});
+            app.events.push(queued);
+        }
+        for i in 0..3 {
+            let mut terminal = terminal_event(4 + i, task, turn);
+            terminal.event_type = match (mask / 3u64.pow(i as u32)) % 3 {
+                0 => {
+                    done = false;
+                    continue;
+                }
+                1 => RuntimeEventType::PostTaskJobCompleted,
+                _ => RuntimeEventType::PostTaskJobFailed,
+            };
+            terminal.payload = json!({"job_id":format!("job-{i}")});
+            app.events.push(terminal);
+        }
+        assert_eq!(
+            WaitFacts::from_app(&app).evaluation_terminal(task),
+            done,
+            "{mask}"
+        );
+    }
+}
+
+#[test]
 fn terminal_evaluation_is_derived_from_runtime_events() {
     let task_id = TaskId::new();
     let turn_id = TurnId::new();
@@ -686,6 +779,22 @@ fn terminal_evaluation_is_derived_from_runtime_events() {
     stage_failure.payload = json!({"phase": "evaluation_scheduling", "terminal": true});
     app.events.push(stage_failure);
     assert!(WaitFacts::from_app(&app).evaluation_terminal(stage_task_id));
+}
+
+#[test]
+fn property_snapshot_secret_redaction_is_idempotent() {
+    for key in ["api_key", "token", "access-token", "PASSWORD", "secret"] {
+        for value in ["fixture_value_123", "测试值123", "abc-de-fg"] {
+            for input in [
+                format!("{key}={value}"),
+                format!(r#"{{"{key}":"{value}"}}"#),
+            ] {
+                let sanitized = redacted_ui_text(&input);
+                assert!(!sanitized.contains(value), "{key}");
+                assert_eq!(redacted_ui_text(&sanitized), sanitized);
+            }
+        }
+    }
 }
 
 #[test]

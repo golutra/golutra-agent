@@ -1,7 +1,7 @@
 # 整体验收 · 2026-11-16
 
 本轮针对当前未提交工作区重新执行整体测试，覆盖 Rust 全工作区、IPC/TUI 进程、SDK、
-协议生成、浏览器、Release 构建与隔离安装。沿用主代理加三个子代理的分工，
+协议生成、Release 构建与隔离安装。沿用主代理加三个子代理的分工，
 所有测试输出保留在 `/tmp/golutra-full-validation.3116hB/`。
 
 ## 环境与范围
@@ -22,7 +22,6 @@
 | TUI Driver 按 CI 串行运行 | 修复后 7 通过、1 个真实模型测试忽略 |
 | TypeScript SDK | 类型检查通过，9 项测试通过 |
 | Python SDK | 编译检查通过，14 项测试通过 |
-| 扩展与 npm OpenCLI 包装 | 10 项测试通过；变量统一后启动器定向复测通过 |
 | 发布脚本 | 修正命名后 39 项全部通过 |
 | 协议与 SDK 生成 | Rust schema、TS、Python 三份生成结果与当前工作区逐字节一致 |
 | npm audit | 0 漏洞 |
@@ -32,7 +31,7 @@
 | 原生运行合同 smoke | 6 项通过 |
 | 原生压缩包 smoke | 11 项通过，包含真实 PTY、共享数据及卸载隔离 |
 | npm 压缩包 smoke | 通过，包含真实 PTY |
-| 临时 npm 真实安装 | 20 个包安装成功；双入口版本/help、OpenCLI 解析、Agent 运行与 TUI 真实终端均通过 |
+| 临时 npm 真实安装 | 20 个包安装成功；双入口版本/help、Agent 运行与 TUI 真实终端均通过 |
 
 Rust 统计取每个 Cargo 测试目标最后一条汇总，排除凭据进程测试打印的两条重复子进程
 通过记录。原始所有汇总行相加为 2,315 通过；这里报告的 2,313 没有重复计算它们。
@@ -40,17 +39,9 @@ Rust 统计取每个 Cargo 测试目标最后一条汇总，排除凭据进程�
 
 最终全量命令为 `cargo test --workspace --locked --no-fail-fast`，未通过筛选、
 强制串行或删除失败用例取得通过。`rust-workspace-final.log` 与 `clippy-final.log`
-保留完整结果。11 项忽略包含真实浏览器、真实模型与辅助入口，其中本轮另外执行了
-Ego、隔离 Chrome 及各自结束任务的实测。
+保留完整结果。
 
 ## 验收发现与修正
-
-### 环境变量命名
-
-发布检查发现新浏览器代码使用了项目命名空间之外的 `GOLUTRA_OPENCLI_*` 等名称。
-生产适配器、npm 启动器、测试夹具与文档已统一到 `GOLUTRA_AGENT_OPENCLI_*`、
-`GOLUTRA_AGENT_EGO_*`、`GOLUTRA_AGENT_CHROME_*` 和 `GOLUTRA_AGENT_BACKGROUND_*`。
-没有放宽命名检查；现有浏览器配置 JSON 的路径和字段保持兼容。
 
 ### IPC 响应丢弃竞态
 
@@ -89,7 +80,7 @@ SDK 元数据相关的兼容校验，不能断言只有改变偏移才能修复�
 发布凭据，不全局安装，不发布包。安装后的入口及依赖检查另存于安装验收日志。
 
 实测 `golutra-agent` 和 `golutra-agent-tui` 两入口版本均为 `0.3.9`，帮助正常；
-安装的 OpenCLI 依赖解析和实际运行版本均为 `2.0.3`。安装后的 Agent 使用 mock
+安装后的 Agent 使用 mock
 provider 完成一次任务并返回 verification pass，安装后的 TUI 在真实 PTY 中完成
 启动、渲染和退出。版本号未递增，这些是本地验收产物，不代表 npm registry 已更新。
 汇总见 `package-acceptance-summary.json`。
@@ -99,34 +90,6 @@ provider 完成一次任务并返回 verification pass，安装后的 TUI 在真
 npm 平台包 SHA-256：
 `bb852e5681f5310e6841475b103b9ab84d3e4159b331a6cfabfa1826dae11ed8`。
 
-## 浏览器实测
-
-| 环境 | 结果 | 观察 |
-| --- | --- | --- |
-| Ego 0.6.3.14 / SDK 2.2.1 | 通过，0.77 秒 | 后台回执 7 ms；导航 1 次、点击效果 1 次；PNG 显示 `Count: 1` |
-| 独立 Chrome for Testing / OpenCLI 2.0.3 / 官方扩展 1.0.27 | 通过，3.23 秒 | 后台回执低于 1 ms；导航 1 次、点击效果 1 次；PNG 显示 `Count: 1` |
-| 用户普通 Chrome / 当前 daemon | 未通过稳定性验收 | 30 秒观察到 24 次扩展重连；本轮没有重复页面动作 |
-
-这些耗时来自单次本地测试，两个后端调用结构不同，不能用作性能排名。
-两种成功环境均验证了相同调用 ID 不重复执行，先检查 PNG，再独立结束测试任务。
-Ego 原测试空间和隔离 Chrome 受管页已清理；用户其他标签及配置未改动。
-
-截至上述全量验收时，普通 Chrome 与 Ego 同时连接同一个 OpenCLI daemon，共享 contextId
-导致连接相互替换尚未确认。不能将当时隔离 Chrome 通过等同于普通 Chrome 已稳定。
-详细日志、截图及清理回执见证据目录中的 `browser-report.md` 和两组 evidence 子目录。
-
-## 后续普通 Chrome 复测与选择入口
-
-后续 lsof 连续采样观察到 Chrome 和 Ego 新连接交替；OpenCLI 按相同 contextId 替换旧连接。
-用户停用 Ego 中的 OpenCLI 扩展后，60 秒内 61 次状态采样全部在线，新增连接为 0，
-daemon/context/lastSeen 不变。普通 Chrome 后台验收随后通过（4.32 秒，导航/点击效果均为 1），
-截图已查看，任务单独释放。证据：
-`/var/folders/fv/2smpjc6d2fl4d73rdtdy12q00000gn/T/golutra-background-browser-live-Jvf5MR`。
-这补充了前表中的失败，不代表完成长期稳定性测试。
-
-再按用户要求实现 Ego 优先、缺浏览器时确认安装和 Agent 可写的 `browser_backend`。
-本次增量测试、统一路由下两种真实浏览器验收及限制见
-[浏览器选择与安装验收](browser-selection-validation-2026-11-16.md)。前面的全量计数属于当时版本，未据此声称增量后的全项目重新跑过。
 
 之后的 [Agent 运行时审查](agent-runtime-review-2026-11-16.md) 继续修复后台结果归并、
 大输出信息丢失、无历史摘要的压缩持久化和进程启动前取消。本阶段相关模块最终

@@ -44,7 +44,6 @@ use uuid::Uuid;
 
 const CLI_ACTOR_ID: &str = "golutra-agent-cli";
 
-mod browser;
 mod interactive_entry;
 mod mcp_server;
 
@@ -79,14 +78,6 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Connect and diagnose optional browser backends.
-    Browser {
-        /// Emit one versioned result object for integrations, without interactive prompts.
-        #[arg(long, global = true)]
-        json: bool,
-        #[command(subcommand)]
-        command: browser::BrowserCommand,
-    },
     AppServer {
         #[arg(
             long,
@@ -845,22 +836,8 @@ async fn main() -> miette::Result<()> {
 }
 
 async fn run_cli() -> miette::Result<()> {
-    // Chrome 直接启动此原生文件并传扩展 origin；在 clap/TUI 和 stdout 日志前接管。
-    if let Some(origin) = std::env::args()
-        .nth(1)
-        .filter(|arg| arg.starts_with("chrome-extension://"))
-    {
-        let root = golutra_agent_tools::browser::chrome::install::connection_dir()
-            .map_err(|e| miette::miette!("{e}"))?;
-        return golutra_agent_tools::browser::chrome::transport::serve(&root, &origin)
-            .await
-            .map_err(|e| miette::miette!("{e}"));
-    }
     interactive_entry::launch_if_interactive()?;
     let cli = Cli::parse();
-    if let Command::Browser { command, json } = &cli.command {
-        return browser::run(command, *json).await;
-    }
     if let Command::AppServer { addr, stdio } = &cli.command {
         return if *stdio {
             golutra_agent_app_server::run_stdio().await
@@ -967,7 +944,6 @@ async fn run_runtime_command(cli: Cli) -> miette::Result<()> {
         other => Box::pin(async {
         match other {
         Command::AppServer { .. } => unreachable!("app-server exits before runtime setup"),
-        Command::Browser { .. } => unreachable!("browser exits before runtime setup"),
         Command::Plugin { .. } => unreachable!("plugin exits before runtime setup"),
         Command::Service { .. } => unreachable!("service exits before runtime setup"),
         Command::Chat { prompt } => {

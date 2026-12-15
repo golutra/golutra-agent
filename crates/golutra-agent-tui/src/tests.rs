@@ -1140,6 +1140,69 @@ async fn double_escape_requires_consecutive_empty_composer_input() {
 }
 
 #[test]
+fn property_turn_replay_keeps_order_attachments_and_only_visible_previews() {
+    let session = SessionId::new();
+    let task = TaskId::new();
+    for count in 1..=8 {
+        let turns: Vec<_> = (0..count).map(|_| TurnId::new()).collect();
+        let mut events = Vec::new();
+        let mut add = |turn, kind, payload| {
+            let mut e = transcript_event(events.len() as u64, session, task, kind, payload);
+            e.turn_id = Some(turn);
+            events.push(e);
+        };
+        for &turn in &turns {
+            add(
+                turn,
+                RuntimeEventType::TaskCreated,
+                json!({"payload":{"prompt":"initial","attachments":[{"path":"文"}]}}),
+            );
+        }
+        for (i, &turn) in turns.iter().enumerate().rev() {
+            let mut data = json!({"prompt":format!("new{i}")});
+            if i % 2 == 0 {
+                data["attachments"] = json!([]);
+            }
+            add(turn, RuntimeEventType::TurnUpdated, json!({"payload":data}));
+            add(
+                turn,
+                RuntimeEventType::TurnUpdated,
+                json!({"payload":{"prompt":"  "}}),
+            );
+            add(
+                turn,
+                RuntimeEventType::AssistantMessage,
+                json!({"content":format!("reply{i}"),"model":"hidden"}),
+            );
+            add(
+                turn,
+                RuntimeEventType::ToolCompleted,
+                json!({"envelope":{"summary":format!("tool{i}")},"summary":"hidden"}),
+            );
+        }
+        events.reverse();
+        for _ in 0..events.len() {
+            events.rotate_left(1);
+            let items = historical_turn_items(&events);
+            assert_eq!(items.len(), count);
+            for (i, item) in items.iter().enumerate() {
+                assert_eq!(item.turn_id, turns[i]);
+                assert_eq!(item.prompt, format!("new{i}"));
+                let paths: &[&str] = if i % 2 == 0 { &[] } else { &["文"] };
+                assert_eq!(item.attachment_paths, paths);
+                assert_eq!(
+                    item.preview
+                        .iter()
+                        .map(|p| p.text.as_str())
+                        .collect::<Vec<_>>(),
+                    [format!("reply{i}"), format!("tool{i}")]
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn historical_turn_items_deduplicate_turn_updates_and_ignore_missing_ids() {
     let session_id = SessionId::new();
     let task_id = TaskId::new();
@@ -4440,7 +4503,7 @@ fn reasoning_effort_order_and_saved_payload_include_lowercase_max_and_ultra() {
             effort_label(app.runtime_controls.reasoning_effort),
             expected
         );
-        assert_eq!(reasoning_effort_label(auth_effort), expected);
+        assert_eq!(effort_label(auth_effort), expected);
     }
     app.runtime_controls.cycle_effort(false);
     assert_eq!(effort_label(app.runtime_controls.reasoning_effort), "ultra");

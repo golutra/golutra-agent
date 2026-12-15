@@ -68,8 +68,8 @@ use tempfile::tempdir;
 
 use super::*;
 
-#[path = "browser_image_tests.rs"]
-mod browser_image_tests;
+#[path = "tool_image_tests.rs"]
+mod tool_image_tests;
 
 fn objective_test_report(tool_name: &str, command: Option<&str>) -> ToolExecutionReport {
     ToolExecutionReport {

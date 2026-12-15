@@ -768,233 +768,163 @@ pub(crate) fn trace_event_payload(
     trace_event: AgentLoopTraceEvent,
 ) -> Option<(RuntimeEventType, RuntimeEventSource, Value)> {
     let descriptor = observation_descriptor(&trace_event);
-    let mapped = match trace_event {
+    let payload = match trace_event {
         AgentLoopTraceEvent::BackgroundResultsConsumed {
             result_ids,
             request_id,
             turn_id,
-        } => Some((
-            RuntimeEventType::BackgroundResultsConsumed,
-            RuntimeEventSource::Runtime,
+        } => {
             json!({"summary":"background observations included in model context", "result_ids":result_ids,
-                "request_id":request_id,"turn_id":turn_id}),
-        )),
-        AgentLoopTraceEvent::StepStarted(step) => Some((
-            RuntimeEventType::StepStarted,
-            RuntimeEventSource::Runtime,
-            json!({
-                "summary": format!("runtime step {} started", step.step_no),
-                "step": step,
-            }),
-        )),
-        AgentLoopTraceEvent::StepCompleted(completion) => Some((
-            RuntimeEventType::StepCompleted,
-            RuntimeEventSource::Runtime,
-            json!({
-                "summary": format!("runtime step {} completed", completion.snapshot.step_no),
-                "step": completion.snapshot,
-                "fingerprint": completion.fingerprint,
-                "made_progress": completion.made_progress,
-                "made_material_progress": completion.made_material_progress,
-                "repeated_no_progress": completion.repeated_no_progress,
-                "correction_no_progress_steps": completion.correction_no_progress_steps,
-                "correction_no_progress_elapsed_ms": completion.correction_no_progress_elapsed_ms,
-                "advisory": completion.advisory,
-                "should_stop": completion.should_stop,
-                "stop_reason": completion.stop_reason,
-            }),
-        )),
-        AgentLoopTraceEvent::StepCheckpointed(checkpoint) => Some((
-            RuntimeEventType::StepCheckpointed,
-            RuntimeEventSource::Runtime,
-            json!({
-                "summary": "runtime step checkpoint persisted",
-                "checkpoint": checkpoint,
-            }),
-        )),
+                "request_id":request_id,"turn_id":turn_id})
+        }
+        AgentLoopTraceEvent::StepStarted(step) => json!({
+            "summary": format!("runtime step {} started", step.step_no),
+            "step": step,
+        }),
+        AgentLoopTraceEvent::StepCompleted(completion) => json!({
+            "summary": format!("runtime step {} completed", completion.snapshot.step_no),
+            "step": completion.snapshot,
+            "fingerprint": completion.fingerprint,
+            "made_progress": completion.made_progress,
+            "made_material_progress": completion.made_material_progress,
+            "repeated_no_progress": completion.repeated_no_progress,
+            "correction_no_progress_steps": completion.correction_no_progress_steps,
+            "correction_no_progress_elapsed_ms": completion.correction_no_progress_elapsed_ms,
+            "advisory": completion.advisory,
+            "should_stop": completion.should_stop,
+            "stop_reason": completion.stop_reason,
+        }),
+        AgentLoopTraceEvent::StepCheckpointed(checkpoint) => json!({
+            "summary": "runtime step checkpoint persisted",
+            "checkpoint": checkpoint,
+        }),
         AgentLoopTraceEvent::ContextBuilt {
             contributors,
             planned_input_tokens,
-        } => Some((
-            RuntimeEventType::ContextBuilt,
-            RuntimeEventSource::Runtime,
-            json!({
-                "summary": "context built for provider request",
-                "contributors": contributors,
-                "planned_input_tokens": planned_input_tokens,
-            }),
-        )),
+        } => json!({
+            "summary": "context built for provider request",
+            "contributors": contributors,
+            "planned_input_tokens": planned_input_tokens,
+        }),
         AgentLoopTraceEvent::ContextCompacted {
             original_input_tokens,
             planned_input_tokens,
             trimmed_contributors,
-        } => Some((
-            RuntimeEventType::CompactionCompleted,
-            RuntimeEventSource::Runtime,
-            json!({
-                "summary": "context compacted to fit provider budget",
-                "original_input_tokens": original_input_tokens,
-                "planned_input_tokens": planned_input_tokens,
-                "trimmed_contributors": trimmed_contributors,
-            }),
-        )),
+        } => json!({
+            "summary": "context compacted to fit provider budget",
+            "original_input_tokens": original_input_tokens,
+            "planned_input_tokens": planned_input_tokens,
+            "trimmed_contributors": trimmed_contributors,
+        }),
         AgentLoopTraceEvent::ContextCompactionStarted {
             compaction_id,
             original_input_tokens,
             budget_limit,
-        } => Some((
-            RuntimeEventType::CompactionStarted,
-            RuntimeEventSource::Runtime,
-            json!({
-                "summary": "automatic context compaction started",
-                "mode": "automatic",
-                "compaction_id": compaction_id,
-                "original_input_tokens": original_input_tokens,
-                "budget_limit": budget_limit,
-            }),
-        )),
-        AgentLoopTraceEvent::ContextAutoCompacted(record) => Some((
-            RuntimeEventType::CompactionCompleted,
-            RuntimeEventSource::Runtime,
-            json!({
-                "summary": "automatic context compaction completed",
-                "mode": record.mode,
-                "compaction_id": record.compaction_id,
-                "strategy": record.strategy,
-                "summary_attempts": record.summary_attempts,
-                "summary_failure": record.summary_failure,
-                "content": record.summary,
-                "original_message_count": record.original_message_count,
-                "replacement_message_count": record.replacement_message_count,
-                "dropped_message_count": record.dropped_message_count,
-                "protected_prefix_len": record.protected_prefix_len,
-                "original_estimated_tokens": record.original_estimated_tokens,
-                "replacement_estimated_tokens": record.replacement_estimated_tokens,
-                "planned_tool_tokens": record.planned_tool_tokens,
-                "budget_limit": record.budget_limit,
-                "checksum": record.checksum,
-            }),
-        )),
+        } => json!({
+            "summary": "automatic context compaction started",
+            "mode": "automatic",
+            "compaction_id": compaction_id,
+            "original_input_tokens": original_input_tokens,
+            "budget_limit": budget_limit,
+        }),
+        AgentLoopTraceEvent::ContextAutoCompacted(record) => json!({
+            "summary": "automatic context compaction completed",
+            "mode": record.mode,
+            "compaction_id": record.compaction_id,
+            "strategy": record.strategy,
+            "summary_attempts": record.summary_attempts,
+            "summary_failure": record.summary_failure,
+            "content": record.summary,
+            "original_message_count": record.original_message_count,
+            "replacement_message_count": record.replacement_message_count,
+            "dropped_message_count": record.dropped_message_count,
+            "protected_prefix_len": record.protected_prefix_len,
+            "original_estimated_tokens": record.original_estimated_tokens,
+            "replacement_estimated_tokens": record.replacement_estimated_tokens,
+            "planned_tool_tokens": record.planned_tool_tokens,
+            "budget_limit": record.budget_limit,
+            "checksum": record.checksum,
+        }),
         AgentLoopTraceEvent::ContextCompactionFailed {
             compaction_id,
             planned_input_tokens,
             budget_limit,
             reason,
-        } => Some((
-            RuntimeEventType::CompactionFailed,
-            RuntimeEventSource::Runtime,
-            json!({
-                "summary": "automatic context compaction failed",
-                "mode": "automatic",
-                "compaction_id": compaction_id,
-                "planned_input_tokens": planned_input_tokens,
-                "budget_limit": budget_limit,
-                "reason": reason,
-            }),
-        )),
+        } => json!({
+            "summary": "automatic context compaction failed",
+            "mode": "automatic",
+            "compaction_id": compaction_id,
+            "planned_input_tokens": planned_input_tokens,
+            "budget_limit": budget_limit,
+            "reason": reason,
+        }),
         AgentLoopTraceEvent::ContextSnapshot(snapshot) => {
             let cache_diagnostics = context_cache_diagnostics(&snapshot, None);
-            Some((
-                RuntimeEventType::ContextSnapshotCreated,
-                RuntimeEventSource::Runtime,
-                json!({
-                    "summary": "provider request context snapshot created",
-                    "snapshot": snapshot,
-                    "cache_diagnostics": cache_diagnostics,
-                }),
-            ))
+            json!({
+                "summary": "provider request context snapshot created",
+                "snapshot": snapshot,
+                "cache_diagnostics": cache_diagnostics,
+            })
         }
         AgentLoopTraceEvent::ContextSnapshotCaptured { snapshot, request } => {
             let cache_diagnostics = context_cache_diagnostics(&snapshot, Some(&request));
-            Some((
-                RuntimeEventType::ContextSnapshotCreated,
-                RuntimeEventSource::Runtime,
-                json!({
-                    "summary": "provider request context snapshot created",
-                    "snapshot": snapshot,
-                    "cache_diagnostics": cache_diagnostics,
-                }),
-            ))
+            json!({
+                "summary": "provider request context snapshot created",
+                "snapshot": snapshot,
+                "cache_diagnostics": cache_diagnostics,
+            })
         }
         AgentLoopTraceEvent::CandidateReady {
             turn_id,
             tool_count,
             has_assistant_message,
-        } => Some((
-            RuntimeEventType::CandidateReady,
-            RuntimeEventSource::Runtime,
-            json!({
-                "summary": "agent produced a candidate ready for verification",
-                "turn_id": turn_id,
-                "tool_count": tool_count,
-                "has_assistant_message": has_assistant_message,
-            }),
-        )),
-        AgentLoopTraceEvent::VerificationReady { plan_id } => Some((
-            RuntimeEventType::VerificationReady,
-            RuntimeEventSource::Verifier,
-            json!({
-                "summary": "verification plan is ready to execute",
-                "plan_id": plan_id,
-            }),
-        )),
-        AgentLoopTraceEvent::VerificationPlanned(plan) => Some((
-            RuntimeEventType::VerificationPlanned,
-            RuntimeEventSource::Verifier,
-            json!({
-                "summary": format!("verification plan created for {:?}", plan.task_class),
-                "plan": plan,
-            }),
-        )),
-        AgentLoopTraceEvent::VerificationAssertionCompleted(assertion) => Some((
-            RuntimeEventType::VerificationAssertionCompleted,
-            RuntimeEventSource::Verifier,
-            json!({
-                "summary": format!(
-                    "verification assertion {} completed as {:?}",
-                    assertion.criterion_id,
-                    assertion.status
-                ),
-                "assertion": assertion,
-            }),
-        )),
+        } => json!({
+            "summary": "agent produced a candidate ready for verification",
+            "turn_id": turn_id,
+            "tool_count": tool_count,
+            "has_assistant_message": has_assistant_message,
+        }),
+        AgentLoopTraceEvent::VerificationReady { plan_id } => json!({
+            "summary": "verification plan is ready to execute",
+            "plan_id": plan_id,
+        }),
+        AgentLoopTraceEvent::VerificationPlanned(plan) => json!({
+            "summary": format!("verification plan created for {:?}", plan.task_class),
+            "plan": plan,
+        }),
+        AgentLoopTraceEvent::VerificationAssertionCompleted(assertion) => json!({
+            "summary": format!(
+                "verification assertion {} completed as {:?}",
+                assertion.criterion_id,
+                assertion.status
+            ),
+            "assertion": assertion,
+        }),
         AgentLoopTraceEvent::VerificationCompleted {
             record,
             terminal,
             findings,
-        } => Some((
-            RuntimeEventType::VerificationCompleted,
-            RuntimeEventSource::Verifier,
-            json!({
-                "summary": format!("verification result: {:?}", record.result),
-                "terminal": terminal,
-                "record": record,
-                "assistant_findings": findings,
-            }),
-        )),
-        AgentLoopTraceEvent::CorrectionIssued(correction) => Some((
-            RuntimeEventType::ContinuationDecided,
-            RuntimeEventSource::Runtime,
-            json!({
-                "summary": "runtime requested a bounded correction after verification",
-                "reason": "verification_failed",
-                "correction": correction,
-            }),
-        )),
+        } => json!({
+            "summary": format!("verification result: {:?}", record.result),
+            "terminal": terminal,
+            "record": record,
+            "assistant_findings": findings,
+        }),
+        AgentLoopTraceEvent::CorrectionIssued(correction) => json!({
+            "summary": "runtime requested a bounded correction after verification",
+            "reason": "verification_failed",
+            "correction": correction,
+        }),
         AgentLoopTraceEvent::ProviderStarted {
             request_id,
             provider_id,
             model_id,
-        } => Some((
-            RuntimeEventType::ProviderStarted,
-            RuntimeEventSource::Provider,
-            json!({
-                "summary": "provider request started",
-                "provider_request_id": request_id,
-                "provider_id": provider_id,
-                "model_id": model_id,
-            }),
-        )),
+        } => json!({
+            "summary": "provider request started",
+            "provider_request_id": request_id,
+            "provider_id": provider_id,
+            "model_id": model_id,
+        }),
         AgentLoopTraceEvent::ProviderStreamed {
             request_id,
             provider_id,
@@ -1009,17 +939,13 @@ pub(crate) fn trace_event_payload(
                 }),
                 event => json!(event),
             };
-            Some((
-                RuntimeEventType::ProviderStreamed,
-                RuntimeEventSource::Provider,
-                json!({
-                    "summary": "provider response delta received",
-                    "provider_request_id": request_id,
-                    "provider_id": provider_id,
-                    "model_id": model_id,
-                    "delta": delta,
-                }),
-            ))
+            json!({
+                "summary": "provider response delta received",
+                "provider_request_id": request_id,
+                "provider_id": provider_id,
+                "model_id": model_id,
+                "delta": delta,
+            })
         }
         AgentLoopTraceEvent::ProviderCompleted {
             request_id,
@@ -1054,11 +980,7 @@ pub(crate) fn trace_event_payload(
             if let Some(transport_diagnostics) = transport_diagnostics {
                 payload[ProviderTransportDiagnostics::KEY] = transport_diagnostics;
             }
-            Some((
-                RuntimeEventType::ProviderCompleted,
-                RuntimeEventSource::Provider,
-                payload,
-            ))
+            payload
         }
         AgentLoopTraceEvent::ProviderFailed {
             request_id,
@@ -1066,233 +988,153 @@ pub(crate) fn trace_event_payload(
             model_id,
             error,
             metadata,
-        } => Some((
-            RuntimeEventType::ProviderFailed,
-            RuntimeEventSource::Provider,
-            json!({
-                "summary": "provider request failed",
-                "provider_request_id": request_id,
-                "provider_id": provider_id,
-                "model_id": model_id,
-                "error": error,
-                "error_metadata": metadata.map(|metadata| json!({
-                    "response_http_status": metadata.response_http_status,
-                    "http_status": metadata.http_status,
-                    "provider_code": metadata.provider_code,
-                    "error_type": metadata.error_type,
-                    "error_detail": metadata.error_detail,
-                    "attempts": metadata.attempts,
-                    "stream_interrupted": metadata.stream_interrupted,
-                    "request_id": metadata.request_id,
-                    "upstream_response_id": metadata.upstream_response_id,
-                    "retry_after_ms": metadata.retry_after.map(|delay| delay.as_millis()),
-                })),
-            }),
-        )),
-        AgentLoopTraceEvent::TokenUsageRecorded(record) => Some((
-            RuntimeEventType::TokenUsageRecorded,
-            RuntimeEventSource::Provider,
-            json!({
-                "summary": "provider token usage recorded",
-                "record": record,
-            }),
-        )),
+        } => json!({
+            "summary": "provider request failed",
+            "provider_request_id": request_id,
+            "provider_id": provider_id,
+            "model_id": model_id,
+            "error": error,
+            "error_metadata": metadata.map(|metadata| json!({
+                "response_http_status": metadata.response_http_status,
+                "http_status": metadata.http_status,
+                "provider_code": metadata.provider_code,
+                "error_type": metadata.error_type,
+                "error_detail": metadata.error_detail,
+                "attempts": metadata.attempts,
+                "stream_interrupted": metadata.stream_interrupted,
+                "request_id": metadata.request_id,
+                "upstream_response_id": metadata.upstream_response_id,
+                "retry_after_ms": metadata.retry_after.map(|delay| delay.as_millis()),
+            })),
+        }),
+        AgentLoopTraceEvent::TokenUsageRecorded(record) => json!({
+            "summary": "provider token usage recorded",
+            "record": record,
+        }),
         AgentLoopTraceEvent::ToolStarted {
             tool_call_id,
             provider_tool_call_id,
             tool_name,
             display_arguments,
             recovery_policy,
-        } => Some((
-            RuntimeEventType::ToolStarted,
-            RuntimeEventSource::Tool,
-            json!({
-                "summary": format!("tool {tool_name} started"),
-                "tool_call_id": tool_call_id,
-                "provider_tool_call_id": provider_tool_call_id,
-                "tool_name": tool_name,
-                "arguments": display_arguments,
-                "recovery_policy": recovery_policy,
-            }),
-        )),
-        AgentLoopTraceEvent::ToolProgress(progress) => Some((
-            RuntimeEventType::ToolProgress,
-            RuntimeEventSource::Tool,
-            json!({
-                "summary": format!("tool {} {:?}", progress.tool_name, progress.phase),
-                "tool_call_id": progress.tool_call_id,
-                "tool_name": progress.tool_name.clone(),
-                "progress": progress,
-            }),
-        )),
-        AgentLoopTraceEvent::ToolCompleted(_) => None,
-        AgentLoopTraceEvent::PolicyEvaluated(evaluation) => Some((
-            RuntimeEventType::PolicyEvaluated,
-            RuntimeEventSource::Policy,
-            json!({
-                "summary": format!("policy decision: {:?}", evaluation.decision),
-                "record": evaluation,
-            }),
-        )),
-        AgentLoopTraceEvent::ApprovalRequested(approval) => Some((
-            RuntimeEventType::ApprovalRequested,
-            RuntimeEventSource::Policy,
-            json!({
-                "summary": format!("approval required for {}", approval.tool_name),
-                "approval_id": approval.approval_id,
-                "request": approval,
-            }),
-        )),
-        AgentLoopTraceEvent::ApprovalResolved(resolution) => Some((
-            RuntimeEventType::ApprovalResolved,
-            RuntimeEventSource::User,
-            json!({
-                "summary": format!("approval resolved as {:?}", resolution.decision),
-                "approval_id": resolution.approval_id,
-                "resolution": resolution,
-            }),
-        )),
-        AgentLoopTraceEvent::UserQuestionRequested(request) => Some((
-            RuntimeEventType::UserQuestionRequested,
-            RuntimeEventSource::Runtime,
-            json!({
-                "summary": "agent requested structured user input",
-                "question_id": request.question_id,
-                "request": request,
-            }),
-        )),
-        AgentLoopTraceEvent::UserQuestionResolved(resolution) => Some((
-            RuntimeEventType::UserQuestionResolved,
-            RuntimeEventSource::User,
-            json!({
-                "summary": "structured user input received",
-                "question_id": resolution.question_id,
-                "resolution": resolution,
-            }),
-        )),
+        } => json!({
+            "summary": format!("tool {tool_name} started"),
+            "tool_call_id": tool_call_id,
+            "provider_tool_call_id": provider_tool_call_id,
+            "tool_name": tool_name,
+            "arguments": display_arguments,
+            "recovery_policy": recovery_policy,
+        }),
+        AgentLoopTraceEvent::ToolProgress(progress) => json!({
+            "summary": format!("tool {} {:?}", progress.tool_name, progress.phase),
+            "tool_call_id": progress.tool_call_id,
+            "tool_name": progress.tool_name.clone(),
+            "progress": progress,
+        }),
+        AgentLoopTraceEvent::ToolCompleted(_) => return None,
+        AgentLoopTraceEvent::PolicyEvaluated(evaluation) => json!({
+            "summary": format!("policy decision: {:?}", evaluation.decision),
+            "record": evaluation,
+        }),
+        AgentLoopTraceEvent::ApprovalRequested(approval) => json!({
+            "summary": format!("approval required for {}", approval.tool_name),
+            "approval_id": approval.approval_id,
+            "request": approval,
+        }),
+        AgentLoopTraceEvent::ApprovalResolved(resolution) => json!({
+            "summary": format!("approval resolved as {:?}", resolution.decision),
+            "approval_id": resolution.approval_id,
+            "resolution": resolution,
+        }),
+        AgentLoopTraceEvent::UserQuestionRequested(request) => json!({
+            "summary": "agent requested structured user input",
+            "question_id": request.question_id,
+            "request": request,
+        }),
+        AgentLoopTraceEvent::UserQuestionResolved(resolution) => json!({
+            "summary": "structured user input received",
+            "question_id": resolution.question_id,
+            "resolution": resolution,
+        }),
         AgentLoopTraceEvent::RetryScheduled {
             attempt,
             after_request_id,
             reason,
-        } => Some((
-            RuntimeEventType::RetryScheduled,
-            RuntimeEventSource::Runtime,
-            json!({
-                "summary": format!("provider retry attempt {attempt}"),
-                "attempt": attempt,
-                "after_request_id": after_request_id,
-                "reason": reason,
-            }),
-        )),
+        } => json!({
+            "summary": format!("provider retry attempt {attempt}"),
+            "attempt": attempt,
+            "after_request_id": after_request_id,
+            "reason": reason,
+        }),
         AgentLoopTraceEvent::ProviderRecovery {
             request_id,
             recovery,
-        } => Some((
-            RuntimeEventType::RetryScheduled,
-            RuntimeEventSource::Provider,
-            json!({
-                "summary": "provider recovery state changed",
-                "provider_request_id": request_id,
-                "recovery": recovery,
-            }),
-        )),
+        } => json!({
+            "summary": "provider recovery state changed",
+            "provider_request_id": request_id,
+            "recovery": recovery,
+        }),
         AgentLoopTraceEvent::ProviderFallback {
             from_provider,
             to_provider,
             reason,
-        } => Some((
-            RuntimeEventType::ProviderFallback,
-            RuntimeEventSource::Runtime,
-            json!({
-                "summary": format!("provider fallback from {from_provider} to {to_provider}"),
-                "from_provider": from_provider,
-                "to_provider": to_provider,
-                "reason": reason,
-            }),
-        )),
+        } => json!({
+            "summary": format!("provider fallback from {from_provider} to {to_provider}"),
+            "from_provider": from_provider,
+            "to_provider": to_provider,
+            "reason": reason,
+        }),
         AgentLoopTraceEvent::ProviderTransportFallback {
             provider_id,
             from_transport,
             to_transport,
             reason,
-        } => Some((
-            RuntimeEventType::ProviderTransportFallback,
-            RuntimeEventSource::Runtime,
-            json!({
-                "summary": format!(
-                    "provider transport fallback for {provider_id}: {from_transport} -> {to_transport}"
-                ),
-                "provider_id": provider_id,
-                "from_transport": from_transport,
-                "to_transport": to_transport,
-                "reason": reason,
-            }),
-        )),
-        AgentLoopTraceEvent::LoopGuardTriggered { trigger, reason } => Some((
-            RuntimeEventType::LoopGuardTriggered,
-            RuntimeEventSource::Runtime,
-            json!({
-                "summary": reason,
-                "trigger": trigger,
-            }),
-        )),
-        AgentLoopTraceEvent::GovernorDecided(decision) => Some((
-            RuntimeEventType::GovernorDecided,
-            RuntimeEventSource::Governor,
-            json!({
-                "summary": format!("runtime governor decision: {:?}", decision.action),
-                "record": decision,
-            }),
-        )),
-        AgentLoopTraceEvent::PendingTurnStarted(turn) => Some((
-            RuntimeEventType::TurnStarted,
-            RuntimeEventSource::User,
-            json!({
-                "summary": "queued user turn started",
-                "command_id": turn.command_id,
-                "turn_id": turn.turn_id,
-                "prompt": turn.content,
-                "steer": turn.steer,
-            }),
-        )),
-        AgentLoopTraceEvent::PendingTurnStartedWithExecution(configured) => Some((
-            RuntimeEventType::TurnStarted,
-            RuntimeEventSource::User,
-            json!({
-                "summary": "queued user turn started",
-                "command_id": configured.turn.command_id,
-                "turn_id": configured.turn.turn_id,
-                "prompt": configured.turn.content,
-                "steer": configured.turn.steer,
-                "execution_mode": configured.execution.execution_mode,
-                "tool_profile": configured.execution.tool_profile,
-            }),
-        )),
-        AgentLoopTraceEvent::AssistantMessage { content, .. } => Some((
-            RuntimeEventType::AssistantMessage,
-            RuntimeEventSource::Runtime,
-            json!({
-                "summary": compact_event_summary(&content),
-                "content": content,
-            }),
-        )),
-        AgentLoopTraceEvent::UserStep(step) => Some((
-            RuntimeEventType::UserStep,
-            RuntimeEventSource::Runtime,
-            json!({
-                "summary": match &step.kind {
-                    golutra_agent_core::UserStepKind::AssistantText { text } => compact_event_summary(text),
-                    golutra_agent_core::UserStepKind::ToolBatch { summary, .. } => summary.clone(),
-                },
-                "step": step,
-            }),
-        )),
+        } => json!({
+            "summary": format!(
+                "provider transport fallback for {provider_id}: {from_transport} -> {to_transport}"
+            ),
+            "provider_id": provider_id,
+            "from_transport": from_transport,
+            "to_transport": to_transport,
+            "reason": reason,
+        }),
+        AgentLoopTraceEvent::LoopGuardTriggered { trigger, reason } => json!({
+            "summary": reason,
+            "trigger": trigger,
+        }),
+        AgentLoopTraceEvent::GovernorDecided(decision) => json!({
+            "summary": format!("runtime governor decision: {:?}", decision.action),
+            "record": decision,
+        }),
+        AgentLoopTraceEvent::PendingTurnStarted(turn) => json!({
+            "summary": "queued user turn started",
+            "command_id": turn.command_id,
+            "turn_id": turn.turn_id,
+            "prompt": turn.content,
+            "steer": turn.steer,
+        }),
+        AgentLoopTraceEvent::PendingTurnStartedWithExecution(configured) => json!({
+            "summary": "queued user turn started",
+            "command_id": configured.turn.command_id,
+            "turn_id": configured.turn.turn_id,
+            "prompt": configured.turn.content,
+            "steer": configured.turn.steer,
+            "execution_mode": configured.execution.execution_mode,
+            "tool_profile": configured.execution.tool_profile,
+        }),
+        AgentLoopTraceEvent::AssistantMessage { content, .. } => json!({
+            "summary": compact_event_summary(&content),
+            "content": content,
+        }),
+        AgentLoopTraceEvent::UserStep(step) => json!({
+            "summary": match &step.kind {
+                golutra_agent_core::UserStepKind::AssistantText { text } => compact_event_summary(text),
+                golutra_agent_core::UserStepKind::ToolBatch { summary, .. } => summary.clone(),
+            },
+            "step": step,
+        }),
     };
-    if let Some((event_type, source, _)) = &mapped {
-        debug_assert_eq!(*event_type, descriptor.event_type);
-        debug_assert_eq!(*source, descriptor.source);
-    }
-    mapped
+    Some((descriptor.event_type, descriptor.source, payload))
 }
 
 /// 从已脱敏的上下文清单构造非敏感缓存诊断。只哈希消息 wire 摘要，避免

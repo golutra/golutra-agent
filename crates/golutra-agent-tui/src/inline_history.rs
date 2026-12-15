@@ -1861,6 +1861,34 @@ mod boundary_tests {
     }
 
     #[test]
+    fn property_debug_panes_keep_separate_ordered_text_after_wrapping() {
+        for width in 2..=42 {
+            for (left, right) in [
+                ("0123456789", "xyz"),
+                ("1", "abcDEFghijklmnop"),
+                ("", "abc"),
+            ] {
+                let rows = debug_split_history_lines(
+                    vec![Line::from(left)],
+                    vec![Line::from(right)],
+                    width,
+                );
+                let mut a = String::new();
+                let mut b = String::new();
+                for row in rows {
+                    let line = row.to_string();
+                    assert!(line.is_ascii() && line.len() <= usize::from(width));
+                    let (first, second) = line.split_at(usize::from(width / 2));
+                    a.push_str(first.trim());
+                    b.push_str(second.trim());
+                }
+                assert_eq!(a, left);
+                assert_eq!(b, right);
+            }
+        }
+    }
+
+    #[test]
     fn debug_history_does_not_truncate_beyond_the_ratatui_buffer_boundary() {
         let pane_width = 1_u16;
         let expected_rows = usize::from(u16::MAX) + 1;

@@ -226,9 +226,7 @@ impl HostedBackgroundObserver {
             .len()
             > MAX_INLINE_FACT_BYTES
         {
-            // Reuse foreground projection priorities: a large page body or log
-            // must not erase exit status, browser ownership, or recovery controls.
-            // The original unabridged envelope is already stored in the artifact.
+            // 原始结果已归档，内联摘要优先保留退出状态和恢复操作。
             let mut facts_only = output.clone();
             facts_only.model_visible_excerpt = None;
             let projected = golutra_agent_tools::model_visible_tool_result_with_limit(
@@ -381,9 +379,7 @@ impl BackgroundToolObserver for HostedBackgroundObserver {
             scope,
             tool_call_id: request.tool_call_id,
             tool_name: request.tool_name.clone(),
-            backend: if request.tool_name.starts_with("browser_") {
-                "browser"
-            } else if request.tool_name == "subagent" {
+            backend: if request.tool_name == "subagent" {
                 "subagent"
             } else {
                 "process"
@@ -456,21 +452,6 @@ impl BackgroundToolObserver for HostedBackgroundObserver {
             .map_err(tool_error)?;
         batch.sealed = true;
         self.wake_if_ready(&host, batch).await
-    }
-
-    async fn handoff(
-        &self,
-        session_id: SessionId,
-        _turn_id: Option<TurnId>,
-    ) -> Result<(), ToolError> {
-        if session_id != self.task.session_id {
-            return Err(tool_error("background handoff belongs to another session"));
-        }
-        let host = self.host()?;
-        let _admission = host.execution.command_mutex.lock().await;
-        host.suppress_background_continuation(session_id)
-            .await
-            .map_err(tool_error)
     }
 
     async fn cancel(

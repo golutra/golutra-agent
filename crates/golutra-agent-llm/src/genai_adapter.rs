@@ -1239,10 +1239,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn browser_observation_images_remain_binary_in_provider_messages() {
+    fn tool_observation_images_remain_binary_in_provider_messages() {
         let message = ProviderMessage {
             role: ProviderRole::User,
-            content: "browser screenshot".to_owned(),
+            content: "tool image".to_owned(),
             tool_call_id: None,
             tool_name: None,
             tool_calls: Vec::new(),

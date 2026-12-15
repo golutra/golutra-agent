@@ -49,15 +49,17 @@ class NpmPackageTest(unittest.TestCase):
         self.assertIn("GOLUTRA", output)
 
     def test_npm_command_uses_the_windows_command_processor_for_npm_cmd(self) -> None:
-        arguments = ["npm", "pack", "--pack-destination", "C:\\build output"]
-        with (
-            patch.object(package_npm.os, "name", "nt"),
-            patch.dict(package_npm.os.environ, {"COMSPEC": "C:\\Windows\\cmd.exe"}),
-        ):
-            command = package_npm._npm_command(arguments)
-
-        self.assertEqual(command[:4], ["C:\\Windows\\cmd.exe", "/d", "/s", "/c"])
-        self.assertEqual(command[4], package_npm.subprocess.list2cmdline(arguments))
+        for npm in ("npm", "npm.cmd", r"C:\Program Files\nodejs\npm.cmd"):
+            for dest in (r"C:\build output", "中文", "out", "out path\\"):
+                arguments = [npm, "pack", "--pack-destination", dest]
+                with (
+                    self.subTest(npm=npm, dest=dest),
+                    patch.object(package_npm.os, "name", "nt"),
+                    patch.dict(package_npm.os.environ, {"COMSPEC": r"C:\Windows\cmd.exe"}),
+                ):
+                    command = package_npm._npm_command(arguments)
+                    self.assertEqual(command[:4], [r"C:\Windows\cmd.exe", "/d", "/s", "/c"])
+                    self.assertEqual(command[4:], [package_npm.subprocess.list2cmdline(arguments)])
 
     def test_npm_command_executes_directly_outside_windows(self) -> None:
         arguments = ["npm", "pack"]
@@ -80,7 +82,7 @@ class NpmPackageTest(unittest.TestCase):
                 package_json = json.loads(archive.extractfile("package/package.json").read())
             self.assertEqual(package_json["name"], "@golutra/agent")
             self.assertEqual(package_json["version"], "0.1.0")
-            self.assertEqual(package_json["dependencies"]["@jackwener/opencli"], "2.0.3")
+            self.assertFalse(package_json.get("dependencies"))
             self.assertEqual(package_json["engines"]["node"], ">=20.18.1")
             self.assertEqual(
                 package_json["optionalDependencies"],

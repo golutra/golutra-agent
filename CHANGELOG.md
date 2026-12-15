@@ -15,11 +15,8 @@ follow [Semantic Versioning](https://semver.org/) where applicable.
   taking precedence. Preserve capacity signals across SSE and HTTP adapters,
   without treating false flags, echoed input or unrelated diagnostics as errors.
 - Bound CLI and runtime dispatch stack usage with separate async handlers,
-  preventing browser and embedded execution commands from overflowing Windows'
+  preventing embedded execution commands from overflowing Windows'
   default stack.
-- Preserve the canonical script target when launching OpenCLI through Node on
-  Windows, and distinguish a failed version probe from an incompatible version
-  with bounded, redacted diagnostics.
 - Pin SDK schema-generation tooling to `json-schema-to-typescript` 15.0.2 with
   patched `glob` 14.0.6, removing vulnerable transitive dependencies without
   changing the generated protocol types.
@@ -28,10 +25,6 @@ follow [Semantic Versioning](https://semver.org/) where applicable.
 
 ### Added
 
-- Browser automation through Ego's native SDK and Chrome's OpenCLI extension,
-  reusing the user's browser profile, with explicit connection and stop controls.
-- Automatic browser discovery (Ego first, then Chrome), session-level backend
-  selection, and consent-based Ego installation when neither browser is available.
 - Durable background batches, result inboxes, subagent registries and messages,
   same-session continuation, and `/agents` controls.
 - Structured subagent assignments, restrictive child tool profiles, and resource,
@@ -45,8 +38,6 @@ follow [Semantic Versioning](https://semver.org/) where applicable.
   retain child findings independently of public failure diagnostics.
 - Preserve short child answers when budgeting long batches and acknowledge only
   complete observed findings, with explicit pagination and omitted-result facts.
-- Simplify `/connect` output and keep implementation diagnostics in details.
-- Include OpenCLI 2.0.3 with the npm launcher; require Node.js 20.18.1 or newer.
 
 ### Fixed
 
@@ -55,8 +46,6 @@ follow [Semantic Versioning](https://semver.org/) where applicable.
   forcing them through file-evidence matching and repeated correction loops.
 - Close background cancellation, message-attribution, process-reaping and OS-lock
   lifetime races; preserve unfinished and uncertain outcomes during recovery.
-- Retain browser backend bindings for active tasks and separate Ego native
-  control from Chrome extension connections.
 
 ### Compatibility and distribution
 

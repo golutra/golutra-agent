@@ -39,9 +39,6 @@ pub(super) fn render_table(
 
     let mut widths = natural_column_widths(table, column_count);
     shrink_columns(&mut widths, content_width);
-    if widths.iter().any(|column| *column < MIN_COLUMN_WIDTH) {
-        return render_records(table, column_count, width, base_style);
-    }
     render_columns(table, column_count, &widths, base_style)
 }
 
@@ -167,10 +164,14 @@ fn render_records(
                 .unwrap_or_else(|| format!("Column {}", column + 1));
             let prefix = format!("{}: ", label.trim());
             let prefix_width = UnicodeWidthStr::width(prefix.as_str());
-            let value = record.get(column).cloned().unwrap_or_default();
-            if prefix_width < width {
-                let value_lines =
-                    wrap_rich_text(&value, width.saturating_sub(prefix_width), base_style);
+            let empty = RichText::default();
+            let value = record.get(column).unwrap_or(&empty);
+            // 只剩一格时，双宽字素必须移到标签下方，不能越过终端右边界。
+            let available = width.saturating_sub(prefix_width);
+            let inline = (available > 0).then(|| wrap_rich_text(value, available, base_style));
+            if let Some(value_lines) = inline
+                && (available > 1 || value_lines.iter().all(|line| line.width() <= available))
+            {
                 lines.extend(prefix_lines(
                     value_lines,
                     vec![Span::styled(
@@ -189,12 +190,12 @@ fn render_records(
                 ));
                 if width >= 4 {
                     lines.extend(prefix_lines(
-                        wrap_rich_text(&value, width - 2, base_style),
+                        wrap_rich_text(value, width - 2, base_style),
                         vec![Span::raw("  ")],
                         vec![Span::raw("  ")],
                     ));
                 } else {
-                    lines.extend(wrap_rich_text(&value, width, base_style));
+                    lines.extend(wrap_rich_text(value, width, base_style));
                 }
             }
         }
@@ -231,18 +232,26 @@ fn rich_text_width(text: &RichText) -> usize {
 }
 
 fn shrink_columns(widths: &mut [usize], target: usize) {
-    let mut total = widths.iter().sum::<usize>();
-    while total > target {
-        let Some((index, _)) = widths
-            .iter()
-            .enumerate()
-            .filter(|(_, width)| **width > MIN_COLUMN_WIDTH)
-            .max_by_key(|(_, width)| **width)
-        else {
-            break;
-        };
-        widths[index] = widths[index].saturating_sub(1);
-        total = total.saturating_sub(1);
+    if widths.iter().sum::<usize>() <= target {
+        return;
+    }
+    // 找到不超预算的最大统一上限。原算法每次缩减最右侧的最高列，
+    // 因此最后不足一轮的剩余格从左向右分给仍能增长的列。
+    let capped_total = |cap| widths.iter().map(|&w| w.min(cap)).sum::<usize>();
+    let mut low = MIN_COLUMN_WIDTH;
+    let mut high = target;
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        if capped_total(mid) <= target {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    let mut extra = target.saturating_sub(capped_total(low));
+    for w in widths.iter_mut().filter(|w| **w > low) {
+        *w = low + usize::from(extra > 0);
+        extra = extra.saturating_sub(1);
     }
 }
 
@@ -286,6 +295,54 @@ fn align_line(line: Line<'static>, width: usize, alignment: Alignment) -> Vec<Sp
 mod tests {
     use super::super::{markdown::parse_markdown, model::MarkdownBlock};
     use super::*;
+
+    #[test]
+    fn property_column_allocation_matches_rightmost_maximum_reduction() {
+        // 用小域穷举同宽、部分同宽、超预算和无需收缩的输入，保留旧算法作为独立规格。
+        for mut code in 0..6usize.pow(4) {
+            let mut initial = [MIN_COLUMN_WIDTH; 4];
+            for w in &mut initial {
+                *w += code % 6;
+                code /= 6;
+            }
+            let mut expected = initial;
+            for target in (4 * MIN_COLUMN_WIDTH..=initial.iter().sum::<usize>() + 1).rev() {
+                if expected.iter().sum::<usize>() > target {
+                    let i = (0..4).max_by_key(|&i| expected[i]).unwrap();
+                    expected[i] -= 1;
+                }
+                let mut actual = initial;
+                shrink_columns(&mut actual, target);
+                assert_eq!(actual, expected, "{initial:?} {target}");
+            }
+        }
+    }
+
+    #[test]
+    fn property_narrow_records_fit_double_width_values() {
+        let ascii = parse_markdown("| A | B |\n| --- | --- |\n| ab | cd |");
+        let MarkdownBlock::Table(table) = &ascii.blocks[0] else {
+            panic!("table")
+        };
+        assert_eq!(render_table(table, 4, theme::body())[0].to_string(), "A: a");
+        for name in ["A", "Name", "中文", "👩‍💻"] {
+            let source = format!("| {name} | B |\n| --- | --- |\n| 中 | 好 |");
+            let document = parse_markdown(&source);
+            let MarkdownBlock::Table(table) = &document.blocks[0] else {
+                panic!("table")
+            };
+            for width in 2..=20 {
+                let lines = render_table(table, width, theme::body());
+                assert!(
+                    lines.iter().all(|line| line.width() <= width),
+                    "{name} {width}"
+                );
+                for value in ['中', '好'] {
+                    assert!(lines.iter().any(|line| line.to_string().contains(value)));
+                }
+            }
+        }
+    }
 
     #[test]
     fn wide_table_rows_never_cross_the_layout_width() {

@@ -28,7 +28,7 @@ fn assert_image_wire(body: &Value) {
 }
 
 #[tokio::test]
-async fn browser_images_reach_native_http_wire_for_every_supported_protocol() {
+async fn tool_images_reach_native_http_wire_for_every_supported_protocol() {
     for case in cases() {
         let (url, captured) = spawn_provider(200, case.text_response_fixture).await;
         provider(case, url)

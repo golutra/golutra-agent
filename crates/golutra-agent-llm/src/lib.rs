@@ -2542,21 +2542,6 @@ pub fn provider_tool_description(tool_name: &str) -> &'static str {
         "runtime_status" => {
             "Read a bounded current-task summary: active processes and children, recent unresolved tool failures, validation, request usage and elapsed time. No arguments; no polling required when existing completion notifications suffice."
         }
-        "browser_status" => {
-            "Inspect the configured Ego browser and this session's Space without taking control."
-        }
-        "browser_help" => {
-            "Read the installed Ego SDK guide in pages before browser use. Follow next_offset; the runtime supplies task/page handles."
-        }
-        "browser_run" => {
-            "Control the session's Ego browser using JavaScript. Observe before unfamiliar actions; verify results. Use browser.screenshot(page) for model-visible images. Never automatically replay uncertain side effects."
-        }
-        "browser_handoff" => {
-            "Give the current browser Space to the user and wait for their confirmation before resuming."
-        }
-        "browser_finish" => {
-            "Finish a successful browser goal; close intermediate pages and optionally keep the result pages."
-        }
         "subagent" => {
             "Spawn independent work together with run_in_background:true and separate files; keep dispatch brief, write parent files next response. Use returned child_session_id; omit it on spawn. Wait: child_session_ids, wait_ms<=60000. Children cannot delegate."
         }

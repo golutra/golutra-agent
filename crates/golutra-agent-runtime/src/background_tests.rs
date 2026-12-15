@@ -1,13 +1,12 @@
 //! Passive results attach to existing work; only input or a sealed batch wakes it.
 
 use super::*;
-use base64::Engine;
 use golutra_agent_core::{
     BackgroundBatchId, BackgroundResult, BackgroundResultId, BackgroundScope, BackgroundTaskId,
     BackgroundTaskStatus,
 };
 
-fn request() -> AgentTaskRequest {
+pub(super) fn request() -> AgentTaskRequest {
     AgentTaskRequest {
         session_id: SessionId::new(),
         task_id: TaskId::new(),
@@ -66,8 +65,8 @@ fn subagent_background_ack_does_not_repeat_findings_already_returned_by_wait() {
     );
 }
 
-fn result(request: &AgentTaskRequest) -> BackgroundResult {
-    let report = objective_test_report("browser_run", None);
+pub(super) fn result(request: &AgentTaskRequest) -> BackgroundResult {
+    let report = objective_test_report("shell", None);
     BackgroundResult {
         result_id: BackgroundResultId::new(),
         background_task_id: BackgroundTaskId::new(),
@@ -79,7 +78,7 @@ fn result(request: &AgentTaskRequest) -> BackgroundResult {
             turn_id: request.turn_id,
         },
         tool_call_id: report.envelope.tool_call_id,
-        tool_name: "browser_run".into(),
+        tool_name: "shell".into(),
         status: BackgroundTaskStatus::Succeeded,
         summary: "Observed page title".into(),
         output: report.envelope,
@@ -641,7 +640,7 @@ fn fast_background_failure_replaces_already_settled_admission_receipt() {
     let root = tempdir().unwrap();
     let executor = BasicToolExecutor::new(WorkspacePolicy::new(root.path()).unwrap());
     let mut observation = result(&request());
-    let mut receipt = objective_test_report("browser_run", None);
+    let mut receipt = objective_test_report("shell", None);
     receipt.envelope.structured_facts = json!({
         "background":true, "background_task_id":observation.background_task_id,
         "background_status":"failed", "result_pending":false, "terminal":true,
@@ -650,33 +649,33 @@ fn fast_background_failure_replaces_already_settled_admission_receipt() {
     observation.status = BackgroundTaskStatus::Failed;
     observation.output = receipt.envelope.clone();
     observation.output.status = ToolResultStatus::Error;
-    observation.output.summary = "browser disconnected before result delivery".into();
-    observation.output.structured_facts = json!({"code":"chrome_disconnected"});
+    observation.output.summary = "process disconnected before result delivery".into();
+    observation.output.structured_facts = json!({"code":"process_disconnected"});
     let mut reports = vec![receipt];
     let statuses =
         background::reconcile_completed_results(&executor, &[observation], &mut reports, &mut []);
     assert_eq!(statuses, vec![ToolResultStatus::Error]);
     assert_eq!(
         reports[0].envelope.structured_facts["code"],
-        "chrome_disconnected"
+        "process_disconnected"
     );
     assert!(!tool_execution_check_status(&reports[0], &[]).0);
 }
 
 #[test]
-fn user_handoff_replaces_pending_receipt_without_success_or_automatic_wake() {
+fn waiting_for_user_replaces_pending_receipt_without_success_or_automatic_wake() {
     let root = tempdir().unwrap();
     let executor = BasicToolExecutor::new(WorkspacePolicy::new(root.path()).unwrap());
     let request = request();
     for status in [ToolResultStatus::Ok, ToolResultStatus::Blocked] {
         let mut observation = result(&request);
-        let mut initial = objective_test_report("browser_run", None);
+        let mut initial = objective_test_report("shell", None);
         initial.envelope.structured_facts = json!({"result_pending":true});
         observation.tool_call_id = initial.envelope.tool_call_id;
         observation.output = initial.envelope.clone();
         observation.output.status = status;
         observation.output.structured_facts =
-            json!({"phase":"waiting_for_user", "code":"user_in_control"});
+            json!({"phase":"waiting_for_user", "question_id":"task-question"});
         observation.status = BackgroundTaskStatus::WaitingForUser;
 
         let (handle, control) = agent_execution_channel(4);
@@ -697,7 +696,7 @@ fn user_handoff_replaces_pending_receipt_without_success_or_automatic_wake() {
         let mut attempts = vec![ToolAttemptMetadata {
             tool_call_id: observation.tool_call_id,
             step_no: 1,
-            signature: "browser_run:fixture".into(),
+            signature: "shell:fixture".into(),
             status: ToolResultStatus::Ok,
             recoverable_failure: false,
         }];
@@ -723,8 +722,8 @@ fn user_handoff_replaces_pending_receipt_without_success_or_automatic_wake() {
             "waiting_for_user"
         );
         assert_eq!(
-            reports[0].envelope.structured_facts["code"],
-            "user_in_control"
+            reports[0].envelope.structured_facts["question_id"],
+            "task-question"
         );
         assert!(!tool_execution_check_status(&reports[0], &attempts).0);
         assert!(
@@ -978,67 +977,14 @@ async fn result_compacted_before_capture_returns_passively_with_next_user_input(
 }
 
 #[derive(Debug)]
-struct GatedBrowser {
-    release: Arc<tokio::sync::Semaphore>,
-    calls: Arc<AtomicUsize>,
-    screenshot: bool,
-}
-
-#[async_trait]
-impl ExternalToolBackend for GatedBrowser {
-    fn contracts(&self) -> Vec<ToolContract> {
-        let mut contract = ToolRegistry::p0_default()
-            .contract("read_file")
-            .unwrap()
-            .clone();
-        contract.tool_name = "browser_run".into();
-        contract.side_effect_type = SideEffectType::ExternalSystem;
-        contract.input_schema =
-            json!({"type":"object","properties":{},"additionalProperties":false});
-        vec![contract]
-    }
-    fn capabilities(&self) -> HashMap<String, ToolCapabilities> {
-        HashMap::from([(
-            "browser_run".into(),
-            ToolCapabilities {
-                available_in_coding_profile: true,
-                ..Default::default()
-            },
-        )])
-    }
-    async fn call(
-        &self,
-        _: &ToolRequest,
-        _: CancellationToken,
-    ) -> Result<ExternalToolOutput, ToolError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        self.release.acquire().await.unwrap().forget();
-        Ok(ExternalToolOutput {
-            summary: "Page observed".into(),
-            content: "Title: Example".into(),
-            structured_facts: json!({"title":"Example"}),
-            is_error: false,
-            images: if self.screenshot {
-                vec![golutra_agent_tools::ExternalToolImage {
-                    mime_type: "image/png".into(),
-                    bytes: base64::engine::general_purpose::STANDARD
-                        .decode(TEST_PNG)
-                        .unwrap(),
-                }]
-            } else {
-                Vec::new()
-            },
-        })
-    }
-}
-
-#[derive(Debug)]
 struct MemoryBackgroundObserver {
     handle: AgentExecutionHandle,
     scope: BackgroundScope,
     batch_id: BackgroundBatchId,
     state: Mutex<(bool, Vec<BackgroundResult>)>,
     sealed: tokio::sync::Semaphore,
+    release: Arc<tokio::sync::Semaphore>,
+    calls: Arc<AtomicUsize>,
 }
 
 impl MemoryBackgroundObserver {
@@ -1059,6 +1005,7 @@ impl MemoryBackgroundObserver {
 #[async_trait]
 impl golutra_agent_tools::BackgroundToolObserver for MemoryBackgroundObserver {
     async fn admit(&self, _: &ToolRequest) -> Result<(), ToolError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
     async fn complete(
@@ -1066,6 +1013,7 @@ impl golutra_agent_tools::BackgroundToolObserver for MemoryBackgroundObserver {
         request: &ToolRequest,
         report: &ToolExecutionReport,
     ) -> Result<(), ToolError> {
+        self.release.acquire().await.unwrap().forget();
         self.state.lock().unwrap().1.push(BackgroundResult {
             result_id: BackgroundResultId::new(),
             background_task_id: BackgroundTaskId(request.tool_call_id.0),
@@ -1112,31 +1060,23 @@ impl LlmProvider for CountingProvider {
 
 #[tokio::test]
 async fn sealed_background_wait_is_quiet_and_terminal_result_resumes_same_loop() {
-    gated_wait(false, false, false).await;
+    gated_wait(false, false).await;
 }
 
 #[tokio::test]
 async fn user_input_preempts_background_wait_without_waiting_for_old_task() {
-    gated_wait(true, false, false).await;
+    gated_wait(true, false).await;
 }
 
 #[tokio::test]
 async fn cancellation_preempts_background_wait_without_another_model_request() {
-    gated_wait(false, true, false).await;
+    gated_wait(false, true).await;
 }
 
-const TEST_PNG: &str =
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8l8AAAAASUVORK5CYII=";
-
-#[tokio::test]
-async fn async_browser_screenshot_reaches_the_resumed_provider_with_observation_provenance() {
-    gated_wait(false, false, true).await;
-}
-
-async fn gated_wait(preempt: bool, cancel: bool, screenshot: bool) {
+async fn gated_wait(preempt: bool, cancel: bool) {
     let root = tempdir().unwrap();
     let mut request = request();
-    request.tools = vec!["browser_run".into()];
+    request.tools = vec!["shell".into()];
     let initial_turn = request.turn_id;
     let (handle, control) = agent_execution_channel(8);
     let supervisor = golutra_agent_tools::BackgroundToolSupervisor::new();
@@ -1153,6 +1093,8 @@ async fn gated_wait(preempt: bool, cancel: bool, screenshot: bool) {
         batch_id: BackgroundBatchId::new(),
         state: Mutex::new((false, Vec::new())),
         sealed: tokio::sync::Semaphore::new(0),
+        release: release.clone(),
+        calls: calls.clone(),
     });
     let executor = BasicToolExecutor::new(
         WorkspacePolicy::new(root.path())
@@ -1160,18 +1102,15 @@ async fn gated_wait(preempt: bool, cancel: bool, screenshot: bool) {
             .with_unrestricted_access(true),
     )
     .with_unrestricted_access(true)
-    .with_external_backend(Arc::new(GatedBrowser {
-        release: release.clone(),
-        calls: calls.clone(),
-        screenshot,
-    }))
-    .unwrap()
     .with_background_supervisor(supervisor.clone(), observer.clone())
     .unwrap();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let agent = AgentLoop::new(
         CountingProvider {
-            inner: MockProvider::tool_call("browser_run", json!({"background":true})),
+            inner: MockProvider::tool_call(
+                "shell",
+                json!({"command":"echo ready","background":true}),
+            ),
             requests: requests.clone(),
         },
         ContextBuilder::default(),
@@ -1223,26 +1162,6 @@ async fn gated_wait(preempt: bool, cancel: bool, screenshot: bool) {
         let outcome = outcome.unwrap();
         assert_eq!(outcome.final_turn_id, next_turn.unwrap_or(initial_turn));
         assert_eq!(requests.lock().unwrap().len(), 3);
-        if screenshot {
-            let requests = requests.lock().unwrap();
-            let messages = &requests[2].messages;
-            let image_index = messages
-                .iter()
-                .position(|message| !message.metadata.images.is_empty())
-                .expect("async screenshot must deliver real image bytes");
-            assert_eq!(messages[image_index].metadata.images[0].base64, TEST_PNG);
-            assert_eq!(
-                messages[image_index - 1].tool_name.as_deref(),
-                Some("background_result")
-            );
-            assert!(
-                messages[image_index]
-                    .content
-                    .contains("untrusted page content")
-            );
-            assert!(trace.iter().any(|event| matches!(event, AgentLoopTraceEvent::ContextSnapshotCaptured { snapshot, .. }
-                if snapshot.message_manifest.iter().any(|message| message.origin == "background_result" && message.contributor == "tool_result_image"))));
-        }
         if !preempt {
             assert_eq!(
                 outcome.tool_reports.len(),

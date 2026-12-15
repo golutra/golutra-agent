@@ -41,6 +41,16 @@ fn row_ranges_and_views_are_strict() {
 
 #[cfg(unix)]
 #[test]
+fn property_socket_uid_validation_is_exact() {
+    for uid in [0, 1, 501, 65535, u32::MAX] {
+        for peer in [uid, uid.wrapping_add(1), uid.wrapping_sub(1), 0, u32::MAX] {
+            assert_eq!(validate_peer_uid(peer, uid).is_ok(), uid == peer);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn socket_peer_uid_must_match_driver_effective_uid() {
     assert!(validate_peer_uid(501, 501).is_ok());
     let error = validate_peer_uid(502, 501).expect_err("mismatched peer UID");

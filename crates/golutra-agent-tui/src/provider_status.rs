@@ -12,7 +12,7 @@ use golutra_agent_llm::{ProviderGenerationConfig, ProviderProtocol};
 use golutra_agent_protocol::{RuntimeQuery, RuntimeQueryKind};
 use serde_json::Value;
 
-use super::reasoning_effort_label;
+use super::effort_label;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ProviderUiStatus {
@@ -154,7 +154,7 @@ pub(crate) fn provider_profile_footer_label(profile: &ProviderProfile) -> String
     let mode = profile.generation_config.as_ref().and_then(|config| {
         config
             .reasoning_effort
-            .map(|effort| reasoning_effort_label(Some(effort)))
+            .map(|effort| effort_label(Some(effort)))
             .or_else(|| config.enable_thinking.then_some("thinking"))
     });
     mode.map_or_else(|| model.to_owned(), |mode| format!("{model} {mode}"))
@@ -184,7 +184,7 @@ fn provider_model(provider: &Value, provider_id: &str) -> String {
         .and_then(|config| {
             config
                 .reasoning_effort
-                .map(|effort| reasoning_effort_label(Some(effort)).to_owned())
+                .map(|effort| effort_label(Some(effort)).to_owned())
                 .or_else(|| config.enable_thinking.then_some("thinking".to_owned()))
         });
     mode.map_or_else(|| model.to_owned(), |mode| format!("{model} {mode}"))

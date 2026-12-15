@@ -25,7 +25,7 @@ fn main() {
         workspace.join(".git/index").display()
     );
     println!("cargo:rerun-if-env-changed=GOLUTRA_AGENT_BUILD_BINARY_CHECKSUM");
-    emit_tracked_reruns(&workspace);
+    emit_source_reruns(&workspace);
 
     let commit = git_text(&workspace, &["rev-parse", "HEAD"]);
     let status = git_text(
@@ -73,15 +73,19 @@ fn emit(name: &str, value: &str) {
     println!("cargo:rustc-env={name}={value}");
 }
 
-fn emit_tracked_reruns(workspace: &Path) {
-    let Some(files) = git_text(workspace, &["ls-files"]) else {
+fn emit_source_reruns(workspace: &Path) {
+    let Some(files) = git_text(
+        workspace,
+        &["ls-files", "--cached", "--others", "--exclude-standard"],
+    ) else {
         return;
     };
     for relative in files.lines().filter(|line| !line.trim().is_empty()) {
-        println!(
-            "cargo:rerun-if-changed={}",
-            workspace.join(relative).display()
-        );
+        // 未暂存的删除仍在索引中，监听不存在的路径会让 Cargo 每次都重跑构建脚本。
+        let path = workspace.join(relative);
+        if path.exists() {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
     }
 }
 

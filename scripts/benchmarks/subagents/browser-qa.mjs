@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-// Called through the official ego-browser Node runtime with an already observed page.
+// 调用方提供已打开并检查过的测试页面。
 // All game interaction uses browser keyboard/pointer APIs. Evaluation only observes.
 export async function checkGame(page, outputRoot) {
   const arm = new URL(await page.url()).pathname.split('/').filter(Boolean).at(-1);
