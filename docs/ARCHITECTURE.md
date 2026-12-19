@@ -10,9 +10,6 @@ Golutra 的核心系统是什么，
 哪些能力属于核心，哪些能力属于扩展。
 ```
 
-实现时优先以本文档作为架构真相。具体落地顺序、最小 schema 和同步/后台/离线边界见 `implementation-blueprint.md`。
-P0-P2 骨架到可信治理闭环之间的 P2.5 实施边界见 `runtime-governance-completion-design.md`。
-
 ## 核心结论
 
 Golutra 不是普通 CLI agent，也不是 prompt + tools 的包装层。它应设计为 Rust-first Agent Runtime OS。
@@ -69,15 +66,8 @@ GoalLedger
 | --- | --- | --- |
 | P0/P1 | coding agent 主场景下的单 agent、单 active task、多入口、持久事实和基础 verification | 已完成并持续硬化 |
 | P2 | GoalLedger、RuntimeGovernor、memory/evaluation/evolution 和 promotion 类型及受控本地流程 | 已完成，并由 P2.5 门禁约束 |
-| P2.5 | 完整 TaskTrace、ContextSnapshot、durable post-task job、语义 verification、真实 regression、memory quarantine | 已完成当前范围，细节见 `runtime-governance-completion-design.md` |
+| P2.5 | 完整 TaskTrace、ContextSnapshot、durable post-task job、语义 verification、真实 regression、memory quarantine | 已实现 |
 | P3 | 内部/外部代码候选、密封评测、OS-enforced build、不可变 release、canary、launcher 和 rollback | 本地受治理范围已实现；远端 fleet/E5 后置 |
-
-阅读原则：
-
-- `ARCHITECTURE.md` 描述目标态与稳定边界。
-- `implementation-blueprint.md` 决定第一阶段真正要做什么。
-- `runtime-governance-completion-design.md` 决定 P3 前必须补齐的治理可信性门禁。
-- 其他专题文档默认写目标态，但如果与第一阶段范围冲突，以 `implementation-blueprint.md` 为准。
 
 ## 主架构边界
 
@@ -86,7 +76,7 @@ GoalLedger
 - Agent 核心是 runtime，不是 prompt 包装器。CLI、TUI、API、SDK 都要进入同一套 runtime loop。
 - Runtime OS control plane、model boundary 和 observation/governance plane 必须解耦：运行事实可完整保存，但只有显式允许的消息才进入 `ModelInputEnvelope`。
 - 任务完成必须由 `VerificationRecord` 判定，不能只看模型自然语言。
-- `ProviderContract`、`ToolContract`、`PolicyEvaluation`、`ArtifactRecord`、`EvidenceRecord` 属于支持层，细节见 `implementation-blueprint.md` 和观测/记忆专题文档。
+- `ProviderContract`、`ToolContract`、`PolicyEvaluation`、`ArtifactRecord`、`EvidenceRecord` 属于支持层，详见[运行时契约](runtime-contracts.md)和[产物与证据](artifact-evidence-ledger.md)。
 - `GoalLedger`、`RuntimeGovernor`、`VerificationTier`、`EventSamplingPolicy`、`ContextProjectionCache` 属于治理增强；当前轻量确定性 governor 进入 runtime loop，重型评估通过 durable post-task job 运行，ContextProjectionCache 仍因 stale-context 风险保持禁用。
 - 多入口只共享同一套 session protocol，入口层不能各自实现状态机。
 - 长期 memory 是受治理的 durable state，不是直接回灌完整历史；project memory 先 quarantine，只有独立任务证据或人工 review 才能激活，过期/错误反馈会停止检索。
@@ -218,7 +208,6 @@ MemoryGovernance
 
 - `evaluation-observability.md`：观测、验证、复盘、EvaluationCase / EvaluationRun / Scorer / benchmark。
 - `agent-improvement-loop.md`：失败轨迹如何变成可验证、可回滚的 agent 改进。
-- `runtime-governance-completion-design.md`：完整任务事实、持久后台作业、语义验证、真实回归和 memory quarantine。
 - `agent-open-endedness-design.md`：开放式能力、技能晋升和 Promotion Gate。
 - `runtime-contracts.md`：tool/provider/terminal/cancel/retry/fallback 的硬契约。
 - `artifact-evidence-ledger.md`：artifact 与 evidence 的事实层。
@@ -567,20 +556,4 @@ Evaluation / Improvement 模式使用 `Evaluation / Improvement Projection`：
 - debug 信息污染普通用户返回。
 - 多 agent 共享混乱上下文。
 
-## 关联文档
-
-- [background-terminals.md](background-terminals.md)：受管终端、并行调度、输出分页、生命周期事件与 TUI 展示。
-- `agent-runtime-technology-selection.md`：语言、crate、workspace 和库选型。
-- `runtime-contracts.md`：runtime 硬契约。
-- `artifact-evidence-ledger.md`：artifact / evidence 事实层规格。
-- `benchmark-hardening.md`：benchmark 防污染与元数据规范。
-- `runtime-governance-completion-design.md`：P2.5 治理可感知与可信闭环实施记录。
-- `context-memory.md`：token、context、compact、memory 规格。
-- `evaluation-observability.md`：观测、验证、复盘、benchmark 规格。
-- `agent-improvement-loop.md`：失败轨迹如何变成可验证、可回滚的 agent 改进。
-- `implementation-blueprint.md`：第一阶段实现蓝图、最小 schema 和同步/后台边界。
-- `agent-open-endedness-design.md`：开放式能力和 Promotion Gate。
-- `self-evolving-runtime-design.md`：内部/外部代码自进化、密封评测、连续发布和回滚的 P3 目标架构。
-- `supervisor-operations.md`：P3 本地控制面的持久化、命令、构建、canary、launcher 和回滚操作。
-- `research-self-evolving-agent-systems.md`：自修改 agent、防过拟合和发布完整性的一手资料研究。
-- `extensions-sdk-delivery.md`：Plugin/MCP、IPC、TypeScript/Python SDK、安装与交付门禁。
+更多接口、接入与运维说明见[文档索引](README.md)。

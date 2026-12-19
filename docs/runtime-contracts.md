@@ -5,7 +5,6 @@
 本文档定义 Golutra runtime 最容易失真的硬契约：工具、provider、终止、取消、重试、回退和副作用边界。
 
 主架构见 `ARCHITECTURE.md`。
-第一阶段实现范围见 `implementation-blueprint.md`。
 
 ## 当前实现状态
 

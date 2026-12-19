@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, RwLock},
+    sync::{Arc, LazyLock, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -28,6 +28,7 @@ pub use background::{
     BackgroundToolObserver, BackgroundToolSnapshot, BackgroundToolSupervisor,
     ExternalBackgroundTask, background_report_status,
 };
+mod open_browser;
 mod resources;
 mod runtime_observation;
 mod shell_contract;
@@ -151,7 +152,7 @@ pub fn is_pi_plus_tool(tool_name: &str) -> bool {
 
 #[must_use]
 pub fn is_provider_tool(tool_name: &str) -> bool {
-    is_pi_plus_tool(tool_name) || tool_name == "background_task"
+    is_pi_plus_tool(tool_name) || matches!(tool_name, "open_browser" | "background_task")
 }
 
 /// Provider 工具按常见工作流排列，让读取、命令、精确编辑和完整写入形成
@@ -430,37 +431,52 @@ pub trait ToolReplayBackend: std::fmt::Debug + Send + Sync {
     async fn replay(&self, request: &ToolRequest) -> Result<ToolResultEnvelope, ToolError>;
 }
 
+/// 校验器与不可变契约同生共灭。克隆注册表可以共享原条目，分支重新注册同名工具时互不影响。
+#[derive(Debug)]
+struct RegisteredTool {
+    contract: ToolContract,
+    capabilities: ToolCapabilities,
+    validator: OnceLock<Result<jsonschema::Validator, String>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ToolRegistry {
-    contracts: HashMap<String, ToolContract>,
-    capabilities: HashMap<String, ToolCapabilities>,
-    /// evaluate/prepare/invoke 共享已编译 schema，避免同一工具轮次重复编译。
-    compiled_validators: Arc<RwLock<HashMap<String, Arc<jsonschema::Validator>>>>,
+    tools: HashMap<String, Arc<RegisteredTool>>,
 }
 
 impl ToolRegistry {
     #[must_use]
     pub fn p0_default() -> Self {
-        let mut contracts = HashMap::new();
-        let mut capabilities = HashMap::new();
+        let mut registry = Self {
+            tools: HashMap::new(),
+        };
         for tool in BuiltinTool::P0_DEFAULT
             .into_iter()
             .chain(BuiltinTool::INTERNAL)
         {
-            let contract = tool.contract();
-            capabilities.insert(contract.tool_name.clone(), tool.capabilities());
-            contracts.insert(contract.tool_name.clone(), contract);
+            registry.insert(tool.contract(), tool.capabilities());
         }
-        Self {
-            contracts,
-            capabilities,
-            compiled_validators: Arc::new(RwLock::new(HashMap::new())),
-        }
+        registry
+    }
+
+    fn insert(&mut self, contract: ToolContract, capabilities: ToolCapabilities) {
+        self.tools.insert(
+            contract.tool_name.clone(),
+            Arc::new(RegisteredTool {
+                contract,
+                capabilities,
+                validator: OnceLock::new(),
+            }),
+        );
     }
 
     #[must_use]
     pub fn contracts(&self) -> Vec<&ToolContract> {
-        let mut contracts = self.contracts.values().collect::<Vec<_>>();
+        let mut contracts = self
+            .tools
+            .values()
+            .map(|tool| &tool.contract)
+            .collect::<Vec<_>>();
         contracts.sort_by(|left, right| left.tool_name.cmp(&right.tool_name));
         contracts
     }
@@ -469,8 +485,9 @@ impl ToolRegistry {
     #[must_use]
     pub fn provider_contracts(&self) -> Vec<&ToolContract> {
         let mut contracts = self
-            .contracts
+            .tools
             .values()
+            .map(|tool| &tool.contract)
             .filter(|contract| is_provider_tool(&contract.tool_name))
             .collect::<Vec<_>>();
         contracts.sort_by(|left, right| {
@@ -483,12 +500,12 @@ impl ToolRegistry {
 
     #[must_use]
     pub fn contract(&self, tool_name: &str) -> Option<&ToolContract> {
-        self.contracts.get(tool_name)
+        self.tools.get(tool_name).map(|tool| &tool.contract)
     }
 
     #[must_use]
     pub fn capabilities(&self, tool_name: &str) -> Option<&ToolCapabilities> {
-        self.capabilities.get(tool_name)
+        self.tools.get(tool_name).map(|tool| &tool.capabilities)
     }
 
     /// 模型侧 shell 只有一种权威表示；内部 argv 仍受原始合同校验，不属于权限禁用参数。
@@ -504,37 +521,25 @@ impl ToolRegistry {
         contract
     }
 
-    fn validate_tool_arguments(
-        &self,
-        contract: &ToolContract,
-        arguments: &Value,
-    ) -> Result<(), ToolError> {
-        let validator = if let Some(validator) = self
-            .compiled_validators
-            .read()
-            .expect("tool validator cache lock poisoned")
-            .get(&contract.tool_name)
-            .cloned()
-        {
-            validator
-        } else {
-            let compiled = Arc::new(jsonschema::validator_for(&contract.input_schema).map_err(
-                |error| {
-                    ToolError::InvalidArguments(format!(
+    fn validate_tool_arguments(&self, request: &ToolRequest) -> Result<&ToolContract, ToolError> {
+        let tool = self
+            .tools
+            .get(&request.tool_name)
+            .ok_or_else(|| ToolError::UnknownTool(request.tool_name.clone()))?;
+        let contract = &tool.contract;
+        let arguments = &request.arguments;
+        let validator = tool
+            .validator
+            .get_or_init(|| {
+                jsonschema::validator_for(&contract.input_schema).map_err(|error| {
+                    format!(
                         "tool `{}` has an invalid input schema: {error}",
                         contract.tool_name
-                    ))
-                },
-            )?);
-            let mut cache = self
-                .compiled_validators
-                .write()
-                .expect("tool validator cache lock poisoned");
-            cache
-                .entry(contract.tool_name.clone())
-                .or_insert(compiled)
-                .clone()
-        };
+                    )
+                })
+            })
+            .as_ref()
+            .map_err(|error| ToolError::InvalidArguments(error.clone()))?;
         let errors = validator
             .iter_errors(arguments)
             .map(|error| {
@@ -563,7 +568,14 @@ impl ToolRegistry {
             })
             .collect::<Vec<_>>();
         if errors.is_empty() {
-            shell_contract::validate_action_arguments(&contract.tool_name, arguments)
+            shell_contract::validate_action_arguments(&contract.tool_name, arguments)?;
+            if contract.tool_name == "open_browser" {
+                open_browser::operation(
+                    arguments["method"].as_str().unwrap_or_default(),
+                    &arguments["params"],
+                )?;
+            }
+            Ok(contract)
         } else {
             Err(ToolError::InvalidArguments(format!(
                 "tool `{}` arguments do not match its contract: {}",
@@ -571,13 +583,6 @@ impl ToolRegistry {
                 errors.join("; ")
             )))
         }
-    }
-
-    fn invalidate_validator(&self, tool_name: &str) {
-        self.compiled_validators
-            .write()
-            .expect("tool validator cache lock poisoned")
-            .remove(tool_name);
     }
 
     fn register_external(
@@ -602,7 +607,7 @@ impl ToolRegistry {
                     "external tool name cannot be empty".to_owned(),
                 ));
             }
-            if self.contracts.contains_key(&contract.tool_name) {
+            if self.tools.contains_key(&contract.tool_name) {
                 return Err(ToolError::ExternalRegistration(format!(
                     "tool `{}` conflicts with an existing contract",
                     contract.tool_name
@@ -626,10 +631,7 @@ impl ToolRegistry {
                     contract.tool_name
                 )));
             }
-            self.capabilities
-                .insert(contract.tool_name.clone(), capabilities);
-            self.invalidate_validator(&contract.tool_name);
-            self.contracts.insert(contract.tool_name.clone(), contract);
+            self.insert(contract, capabilities);
         }
         Ok(())
     }
@@ -955,13 +957,7 @@ impl ToolRuntime {
     ) -> Result<Self, ToolError> {
         let tool = BuiltinTool::Subagent;
         if self.registry.contract(tool.name()).is_none() {
-            self.registry.invalidate_validator(tool.name());
-            self.registry
-                .contracts
-                .insert(tool.name().to_owned(), tool.contract());
-            self.registry
-                .capabilities
-                .insert(tool.name().to_owned(), tool.capabilities());
+            self.registry.insert(tool.contract(), tool.capabilities());
         }
         self.delegation_inbox = Some(backend.clone());
         self.delegation_backend = Some(backend);
@@ -972,9 +968,7 @@ impl ToolRuntime {
     /// This keeps capability reduction explicit for restricted runtimes and child tasks.
     #[must_use]
     pub fn without_tool(mut self, tool_name: &str) -> Self {
-        self.registry.invalidate_validator(tool_name);
-        self.registry.contracts.remove(tool_name);
-        self.registry.capabilities.remove(tool_name);
+        self.registry.tools.remove(tool_name);
         if matches!(
             BuiltinTool::from_name(tool_name),
             Some(BuiltinTool::Subagent | BuiltinTool::DelegateTask)
@@ -1083,12 +1077,7 @@ impl ToolRuntime {
             && self.replay_backend.is_none()
             && background::requested(&invocation)
         {
-            let contract = self
-                .registry
-                .contract(&invocation.request.tool_name)
-                .ok_or_else(|| ToolError::UnknownTool(invocation.request.tool_name.clone()))?;
-            self.registry
-                .validate_tool_arguments(contract, &invocation.request.arguments)?;
+            self.registry.validate_tool_arguments(&invocation.request)?;
             return background
                 .supervisor
                 .submit(
@@ -1428,12 +1417,7 @@ impl ToolRuntime {
                 "deterministic replay injects a recorded tool result",
             ));
         }
-        let contract = self
-            .registry
-            .contract(&request.tool_name)
-            .ok_or_else(|| ToolError::UnknownTool(request.tool_name.clone()))?;
-        self.registry
-            .validate_tool_arguments(contract, &request.arguments)?;
+        self.registry.validate_tool_arguments(request)?;
 
         let builtin = BuiltinTool::from_name(&request.tool_name);
         let mut policy = match builtin {
@@ -1487,6 +1471,15 @@ impl ToolRuntime {
             }
             Some(BuiltinTool::ShellSession) => process_control_policy(request),
             Some(BuiltinTool::ProcessList) => process_list_policy(request),
+            Some(BuiltinTool::OpenBrowser) => execution_policy(
+                request,
+                PolicyDecision::Ask,
+                if cfg!(target_os = "macos") {
+                    "Use Open Browser outside the shell sandbox with its local profile. If missing, download and install the signed app in Applications."
+                } else {
+                    "Use the installed Open Browser outside the shell sandbox with its local profile"
+                },
+            ),
             Some(BuiltinTool::RuntimeStatus) => execution_policy(
                 request,
                 PolicyDecision::Allow,
@@ -1553,12 +1546,7 @@ impl ToolRuntime {
         if self.replay_backend.is_some() {
             return Ok(SideEffectPreparation::default());
         }
-        let contract = self
-            .registry
-            .contract(&request.tool_name)
-            .ok_or_else(|| ToolError::UnknownTool(request.tool_name.clone()))?;
-        self.registry
-            .validate_tool_arguments(contract, &request.arguments)?;
+        let contract = self.registry.validate_tool_arguments(request)?;
 
         let paths = self.operation_resource_paths(request).await?;
         let resource_lease = resources::acquire(request.session_id, paths).await;
@@ -1638,10 +1626,11 @@ impl ToolRuntime {
                     resource_lease,
                 })
             }
-            None if matches!(
-                contract.side_effect_type,
-                SideEffectType::ExternalSystem | SideEffectType::Network
-            ) =>
+            Some(BuiltinTool::OpenBrowser) | None
+                if matches!(
+                    contract.side_effect_type,
+                    SideEffectType::ExternalSystem | SideEffectType::Network
+                ) =>
             {
                 Ok(SideEffectPreparation::default())
             }
@@ -1687,12 +1676,7 @@ impl ToolRuntime {
         ) {
             return Ok(Vec::new());
         }
-        let contract = self
-            .registry
-            .contract(&request.tool_name)
-            .ok_or_else(|| ToolError::UnknownTool(request.tool_name.clone()))?;
-        self.registry
-            .validate_tool_arguments(contract, &request.arguments)?;
+        self.registry.validate_tool_arguments(request)?;
         match request.tool_name.as_str() {
             "write_file" => {
                 let path = string_arg(&request.arguments, "path")?;
@@ -1851,12 +1835,7 @@ impl ToolRuntime {
                         },
                     });
                 }
-                let contract = self
-                    .registry
-                    .contract(&request.tool_name)
-                    .ok_or_else(|| ToolError::UnknownTool(request.tool_name.clone()))?;
-                self.registry
-                    .validate_tool_arguments(contract, &request.arguments)?;
+                self.registry.validate_tool_arguments(&request)?;
                 if execution_cancellation.is_cancelled() {
                     return Ok(cancelled_report_with_policy(
                         request,
@@ -1964,7 +1943,7 @@ impl ToolRuntime {
                     Some(BuiltinTool::AskUser) => Err(ToolError::UnknownTool(
                         BuiltinTool::AskUser.name().to_owned(),
                     )),
-                    None => {
+                    Some(BuiltinTool::OpenBrowser) | None => {
                         self.execute_external(request, policy, execution_cancellation.clone())
                             .await
                     }
@@ -1993,11 +1972,15 @@ impl ToolRuntime {
                         ToolOperationOutcome::Completed(result) => result,
                         ToolOperationOutcome::Cancelled => {
                             execution_cancellation.cancel();
-                            Ok(cancelled_report_with_policy(
+                            let mut report = cancelled_report_with_policy(
                                 deadline_request,
                                 deadline_policy,
                                 "tool call cancelled during execution",
-                            ))
+                            );
+                            if report.envelope.tool_name == "open_browser" {
+                                report.envelope.structured_facts["outcome_unknown"] = json!(true);
+                            }
+                            Ok(report)
                         }
                         ToolOperationOutcome::TimedOut(completed) => {
                             execution_cancellation.cancel();
@@ -2392,6 +2375,12 @@ impl ToolRuntime {
             policy,
         );
         match BuiltinTool::from_name(&result.envelope.tool_name) {
+            Some(BuiltinTool::OpenBrowser) => {
+                result.envelope.risk = "external_browser_tool".into();
+                if stage == "execution" {
+                    result.envelope.structured_facts["outcome_unknown"] = json!(true);
+                }
+            }
             Some(BuiltinTool::Subagent | BuiltinTool::DelegateTask) => {
                 result.envelope.risk = "delegated_agent".to_owned()
             }
@@ -2581,7 +2570,6 @@ impl ToolRuntime {
                     .before_images
                     .first()
                     .and_then(|image| image.unix_mode),
-                true,
             )),
         }];
         attach_model_visible_change_preview(&mut report, self.policy.workspace_root());
@@ -2739,7 +2727,6 @@ impl ToolRuntime {
                     .before_images
                     .first()
                     .and_then(|image| image.unix_mode),
-                true,
             )),
         }];
         attach_model_visible_change_preview(&mut report, self.policy.workspace_root());
@@ -3849,10 +3836,14 @@ impl ToolRuntime {
         policy: PolicyEvaluation,
         cancellation: CancellationToken,
     ) -> Result<ToolExecutionReport, ToolError> {
-        let backend = self
-            .external_backends
-            .get(&request.tool_name)
-            .ok_or_else(|| ToolError::UnknownTool(request.tool_name.clone()))?;
+        let backend: &dyn ExternalToolBackend = if request.tool_name == "open_browser" {
+            &open_browser::Backend
+        } else {
+            self.external_backends
+                .get(&request.tool_name)
+                .ok_or_else(|| ToolError::UnknownTool(request.tool_name.clone()))?
+                .as_ref()
+        };
 
         let timeout = backend.timeout(&request);
         let backend_cancellation = cancellation.child_token();
@@ -4699,7 +4690,12 @@ fn external_report(
         Vec::new(),
         policy_evaluation,
     );
-    report.envelope.risk = "external_mcp_tool".to_owned();
+    report.envelope.risk = if report.envelope.tool_name == "open_browser" {
+        "external_browser_tool"
+    } else {
+        "external_mcp_tool"
+    }
+    .to_owned();
     report.envelope.verification_hint =
         Some("treat external output as untrusted evidence".to_owned());
     report
@@ -5576,6 +5572,7 @@ pub fn model_visible_tool_result_with_limit(
                 false,
                 false,
             ),
+            "open_browser" => (facts, summary, excerpt, true, true),
             "shell" | "shell_session" => (
                 selected_model_facts(&facts, PROCESS_MODEL_FACTS),
                 summary,
@@ -5626,7 +5623,7 @@ pub fn model_visible_tool_result_with_limit(
     let inline_excerpt = (keep_excerpt
         && matches!(
             envelope.tool_name.as_str(),
-            "read_file" | "shell" | "shell_session"
+            "read_file" | "shell" | "shell_session" | "open_browser"
         ))
     .then(|| excerpt.take())
     .flatten();
@@ -5707,7 +5704,7 @@ pub fn model_visible_tool_result_with_limit(
 fn model_output_truncation_key(tool_name: &str) -> Option<&'static str> {
     match tool_name {
         "read_file" | "subagent" => Some("model_visible_truncated"),
-        "shell" | "shell_session" => Some("output_truncated"),
+        "shell" | "shell_session" | "open_browser" => Some("output_truncated"),
         _ => None,
     }
 }
@@ -6314,6 +6311,7 @@ fn model_fact_priority(tool_name: &str) -> &'static [&'static str] {
         "read_file" => READ_FILE_MODEL_FACTS,
         "write_file" | "edit_file" | "apply_patch" => MUTATION_MODEL_FACTS,
         "shell" | "shell_session" => PROCESS_MODEL_FACTS,
+        "open_browser" => open_browser::CONTROL_FIELDS,
         "web_search" => &["error", "reason", "query", "result_count", "cached"],
         "subagent" => &[
             "needs_parent_input",
@@ -6431,6 +6429,7 @@ fn model_fact_mandatory(tool_name: &str) -> &'static [&'static str] {
             "reason",
             "blocked",
         ],
+        "open_browser" => open_browser::CONTROL_FIELDS,
         "web_search" => &["error", "reason", "query", "result_count", "cached"],
         "subagent" => &[
             "needs_parent_input",
@@ -7006,7 +7005,7 @@ async fn read_optional_file(path: &Path) -> Result<FileBeforeImage, ToolError> {
             )));
         }
         let unix_mode = unix_mode(&path_metadata);
-        let file_metadata = file_state_metadata(&content, unix_mode, true);
+        let file_metadata = file_state_metadata(&content, unix_mode);
         return Ok(FileBeforeImage {
             path: path.to_path_buf(),
             content: Some(content),
@@ -7081,7 +7080,7 @@ async fn read_optional_file(path: &Path) -> Result<FileBeforeImage, ToolError> {
         )));
     }
     let unix_mode = unix_mode(&final_metadata);
-    let file_metadata = file_state_metadata(&content, unix_mode, true);
+    let file_metadata = file_state_metadata(&content, unix_mode);
     Ok(FileBeforeImage {
         path: path.to_path_buf(),
         content: Some(content),
@@ -7107,21 +7106,19 @@ fn file_image_content_bytes(image: &FileBeforeImage) -> usize {
     image.content.as_ref().map_or(0, Vec::len)
 }
 
-fn file_state_metadata(
-    bytes: &[u8],
-    unix_mode: Option<u32>,
-    content_available: bool,
-) -> FileStateMetadata {
+/// 文件快照与变更追踪统一使用原始字节计算摘要、内容类型和长度。
+#[must_use]
+pub fn file_state_metadata(bytes: &[u8], unix_mode: Option<u32>) -> FileStateMetadata {
     FileStateMetadata {
         size_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-        checksum: Some(format!("sha256:{:x}", Sha256::digest(bytes))),
+        checksum: Some(checksum(bytes)),
         unix_mode,
         content_kind: if std::str::from_utf8(bytes).is_ok() && !bytes.contains(&0) {
             FileContentKind::Text
         } else {
             FileContentKind::Binary
         },
-        content_available,
+        content_available: true,
     }
 }
 
@@ -7156,16 +7153,19 @@ async fn file_changes_since(
     Ok((changed_files, after_images))
 }
 
-#[cfg(unix)]
-fn unix_mode(metadata: &std::fs::Metadata) -> Option<u32> {
-    use std::os::unix::fs::PermissionsExt;
-
-    Some(metadata.permissions().mode() & 0o7777)
-}
-
-#[cfg(not(unix))]
-fn unix_mode(_metadata: &std::fs::Metadata) -> Option<u32> {
-    None
+/// 仅保留可恢复的权限位，不包含 Unix 文件类型位。
+#[must_use]
+pub fn unix_mode(metadata: &std::fs::Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(metadata.permissions().mode() & 0o7777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
 }
 
 fn artifact_for(
@@ -7318,14 +7318,20 @@ fn execution_policy(
     decision: PolicyDecision,
     reason: &str,
 ) -> PolicyEvaluation {
+    // 上传审批需要展示站点和文件名，避免 Base64 正文占满审计记录。
+    let resource = if request.tool_name == "open_browser"
+        && request.arguments["method"] == "files"
+        && request.arguments["params"]["method"] == "prepareUpload"
+    {
+        redact_tool_arguments(&request.arguments).to_string()
+    } else {
+        redact_sensitive_text(&request.arguments.to_string()).0
+    };
     PolicyEvaluation {
         policy_ref: golutra_agent_core::PolicyId::new(),
         subject: "tool".to_owned(),
         action: request.tool_name.clone(),
-        resource: bounded_text(
-            &redact_sensitive_text(&request.arguments.to_string()).0,
-            MAX_AUDIT_RESOURCE_CHARS,
-        ),
+        resource: bounded_text(&resource, MAX_AUDIT_RESOURCE_CHARS),
         decision,
         block_disposition: None,
         reason: reason.to_owned(),

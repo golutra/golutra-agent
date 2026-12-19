@@ -223,6 +223,11 @@ impl RuntimeQueryService {
         self.host.query(query).await
     }
 
+    pub(crate) async fn session_cursor(&self, session_id: SessionId) -> Result<u64, ClientError> {
+        self.host.ensure_session_in_workspace(session_id).await?;
+        Ok(self.host.storage.store.session_cursor(session_id).await?)
+    }
+
     pub async fn event_page(&self, request: EventPageRequest) -> Result<EventPage, ClientError> {
         self.host.event_page(request).await
     }

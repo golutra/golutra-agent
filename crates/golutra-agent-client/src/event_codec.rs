@@ -1004,7 +1004,8 @@ pub(crate) fn trace_event_payload(
                 "stream_interrupted": metadata.stream_interrupted,
                 "request_id": metadata.request_id,
                 "upstream_response_id": metadata.upstream_response_id,
-                "retry_after_ms": metadata.retry_after.map(|delay| delay.as_millis()),
+                // 秒数合法时毫秒仍可能超出 JSON 整数范围，只在事件投影时饱和。
+                "retry_after_ms": metadata.retry_after.map(|delay| u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)),
             })),
         }),
         AgentLoopTraceEvent::TokenUsageRecorded(record) => json!({
@@ -1344,6 +1345,22 @@ mod tests {
     use golutra_agent_core::WorkspaceChangeRequirement;
 
     use super::*;
+
+    #[test]
+    fn retry_after_extreme_delay_is_serializable() {
+        let (_, _, payload) = trace_event_payload(AgentLoopTraceEvent::ProviderFailed {
+            request_id: golutra_agent_core::ProviderRequestId::new(),
+            provider_id: "custom".to_owned(),
+            model_id: "fixture".to_owned(),
+            error: "busy".to_owned(),
+            metadata: Some(golutra_agent_llm::ProviderErrorMetadata {
+                retry_after: Some(std::time::Duration::MAX),
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+        assert_eq!(payload["error_metadata"]["retry_after_ms"], u64::MAX);
+    }
 
     #[test]
     fn provider_failure_trace_persists_structured_diagnostics() {

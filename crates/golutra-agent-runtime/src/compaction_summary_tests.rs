@@ -122,8 +122,8 @@ async fn length_and_storage_failures_retry_from_original_history_for_every_proto
                 )
                 .await
                 .unwrap();
-            assert_eq!(result, CHECKPOINT);
-            assert!(record.apply_model_summary(&result));
+            assert_eq!(result.text(), CHECKPOINT);
+            assert!(record.install_model_summary(result));
             assert_eq!(record.summary_attempts, 2);
             assert!(record.summary_failure.is_none());
             let requests = agent.provider.requests.lock().unwrap();

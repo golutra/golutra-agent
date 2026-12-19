@@ -1263,7 +1263,13 @@ async fn failed_event_append_does_not_pollute_causal_lifecycle_indexes() {
         RuntimeEventSource::Provider,
         json!({"provider_request_id": request_id}),
     );
-    // Force the SQL append to fail after the in-memory ledger has been enriched.
+    // 模拟已准备但未落盘的事件被丢弃，例如写入 future 在提交之前被取消。
+    let discarded = host
+        .prepare_canonical_event(failed_provider_start.clone())
+        .await
+        .unwrap();
+    assert_eq!(discarded.parent_event_id, Some(task_event_id));
+    // 再用重复主键触发 SQL 写入失败。两次都不能污染后续事件。
     failed_provider_start.id = task_event_id;
     assert!(host.record_event(failed_provider_start).await.is_err());
 
@@ -1288,6 +1294,7 @@ async fn failed_event_append_does_not_pollute_causal_lifecycle_indexes() {
         .iter()
         .find(|event| event.event_type == RuntimeEventType::ProviderCompleted)
         .expect("completed provider event");
+    assert_eq!(completed.parent_event_id, Some(task_event_id));
     assert!(
         !completed
             .causal_links
@@ -1920,7 +1927,7 @@ async fn assert_delegation_lifecycle(
     parent: SessionId,
 ) {
     // 固定结果已交付而通知尚未落盘的窗口，resume 不得把通知收尾误判为执行中。
-    let notice_lock = host.execution.delegation_notification_lock.lock().await;
+    let notice_lock = crate::delegation::notifications::publication_guard(host, parent).await;
     let request = |arguments: Value| ToolRequest {
         tool_call_id: ToolCallId::new(),
         provider_tool_call_id: None,
@@ -6105,6 +6112,10 @@ async fn cwd_attachment_rejects_foreign_session_access() {
         .expect("cwd a command");
     wait_for_status(&transport_a, session_a, TaskStatus::Completed).await;
 
+    let cursor_error = transport_b
+        .session_cursor(session_a)
+        .await
+        .expect_err("foreign cursor must be rejected");
     let query_error = transport_b
         .query(RuntimeQuery {
             query_id: QueryId::new(),
@@ -6138,7 +6149,13 @@ async fn cwd_attachment_rejects_foreign_session_access() {
         .await
         .expect_err("foreign command must be rejected");
 
-    for error in [query_error, replay_error, subscription_error, command_error] {
+    for error in [
+        cursor_error,
+        query_error,
+        replay_error,
+        subscription_error,
+        command_error,
+    ] {
         assert!(matches!(error, ClientError::InvalidSession(_)));
     }
     assert!(
@@ -14646,4 +14663,242 @@ async fn wait_for_project_memory(transport: &EmbeddedTransport, session_id: Sess
         sleep(Duration::from_millis(25)).await;
     }
     panic!("timed out waiting for project memory quarantine");
+}
+
+#[test]
+fn property_history_eviction_retains_the_newest_valid_summary_once() {
+    let event = history_projection_event(
+        0,
+        TurnId::new(),
+        RuntimeEventType::AssistantMessage,
+        json!({"content":"x"}),
+    );
+    for excess in [0, 1, 7, MAX_CACHED_HISTORY_EVENTS + 4] {
+        let n = MAX_CACHED_HISTORY_EVENTS + excess;
+        for pos in [0, excess.saturating_sub(1), excess, n - 2] {
+            let mut events = vec![event.clone(); n];
+            for (i, item) in events.iter_mut().enumerate() {
+                item.sequence_no = i as u64;
+            }
+            for i in [0, pos, n - 1] {
+                events[i].event_type = RuntimeEventType::CompactionCompleted;
+                events[i].payload = if i == n - 1 {
+                    json!({"content":"invalid"})
+                } else {
+                    json!({"content":test_compaction_summary("latest")})
+                };
+            }
+            bound_cached_history(&mut events);
+            let expected = std::iter::once(pos.min(excess)).chain(excess + 1..n);
+            assert!(events.iter().map(|e| e.sequence_no as usize).eq(expected));
+            bound_cached_history(&mut events);
+            assert_eq!(events.len(), MAX_CACHED_HISTORY_EVENTS);
+        }
+    }
+}
+
+#[test]
+fn property_incremental_cache_matches_sorted_replay_for_late_summaries() {
+    for order in [
+        [1, 2, 3],
+        [3, 2, 1],
+        [1, 3, 2],
+        [2, 1, 3],
+        [2, 3, 1],
+        [3, 1, 2],
+    ] {
+        let mut cache = ContextResourceCache::default();
+        let session = SessionId::new();
+        cache.insert_history(session, Arc::new(vec![]), None);
+        let mut parent = None;
+        for seq in order {
+            let mut event = history_projection_event(
+                seq,
+                TurnId::new(),
+                RuntimeEventType::CompactionCompleted,
+                json!({"content":test_compaction_summary(&seq.to_string())}),
+            );
+            event.parent_event_id = parent;
+            event.session_id = session;
+            parent = Some(event.id);
+            cache.observe_committed_event(&event);
+            cache.observe_committed_event(&event);
+            let events = cache.history(session).unwrap().events;
+            assert!(
+                events
+                    .windows(2)
+                    .all(|pair| pair[0].sequence_no < pair[1].sequence_no)
+            );
+            assert_eq!(
+                cache.history_compaction(session),
+                events.iter().rev().find_map(context_compaction_from_event)
+            );
+        }
+        assert_eq!(cache.history(session).unwrap().events.len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn rollout_rebuild_and_late_publish_converge_after_process_exit() {
+    use std::io::Write;
+    const CHILD_PATH: &str = "GOLUTRA_AGENT_TEST_ROLLOUT_PARTIAL_PATH";
+    if let Some(path) = std::env::var_os(CHILD_PATH) {
+        let path = PathBuf::from(path);
+        let _writer = RolloutWriter::acquire(path.clone()).await.unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(b"{\"sequence_no\":")
+            .unwrap();
+        // 退出时不执行析构，模拟持锁进程在换行前消失。
+        std::process::exit(0);
+    }
+    let workspace = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let host =
+        RuntimeHost::ephemeral_persistent_for_cwd(workspace.path(), root.path().join("runtime"))
+            .await
+            .unwrap();
+    let session_id = host.default_session_id();
+    let thread_id = host.default_thread_id();
+    let path = host.runtime_paths.as_ref().unwrap().rollout_path(thread_id);
+    let now = chrono::Utc::now();
+    let mut thread = ThreadRecord {
+        thread_id,
+        session_id,
+        parent_thread_id: None,
+        forked_from_turn_id: None,
+        forked_from_sequence_no: None,
+        workspace_root: host.workspace_root_string(),
+        rebound_from_workspace_root: None,
+        rollout_path: None,
+        title: "rollout".to_owned(),
+        preview: String::new(),
+        created_at: now,
+        updated_at: now,
+        recency_at: now,
+        archived: false,
+        removed: false,
+    };
+    host.ensure_thread_rollout_path(&mut thread).await.unwrap();
+    let make = |session, n| {
+        host_event(
+            0,
+            session,
+            None,
+            RuntimeEventType::CommandReceived,
+            RuntimeEventSource::Runtime,
+            json!({"summary": "x".repeat(n)}),
+        )
+    };
+    let events = &host.storage.repositories.events;
+    let first = events
+        .append_assigning_sequence(make(session_id, 1))
+        .await
+        .unwrap();
+    let guard = RolloutWriter::acquire(path.clone()).await.unwrap();
+    let rebuild = host.rebuild_thread_rollout(&thread);
+    tokio::pin!(rebuild);
+    assert!(
+        timeout(Duration::from_millis(40), &mut rebuild)
+            .await
+            .is_err()
+    );
+    events
+        .append_assigning_sequence(make(SessionId::new(), 1))
+        .await
+        .unwrap();
+    let second = events
+        .append_assigning_sequence(make(session_id, 10_000))
+        .await
+        .unwrap();
+    drop(guard);
+    assert_eq!(
+        rebuild.await.unwrap().last_sequence_no,
+        Some(second.sequence_no)
+    );
+    host.publish_committed_event(second.clone()).await.unwrap();
+    host.publish_committed_event(first.clone()).await.unwrap();
+    let expected = |event: &RuntimeEvent| rollout_line(&thread, event).unwrap();
+    let read = || {
+        fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| line.as_bytes().to_vec())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(read(), [expected(&first), expected(&second)]);
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::rollout_rebuild_and_late_publish_converge_after_process_exit",
+        ])
+        .env(CHILD_PATH, &path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(fs::read(&path).unwrap().ends_with(b":"));
+    host.record_event(make(session_id, 2)).await.unwrap();
+    let all = events.load(session_id, None, None).await.unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(read(), all.iter().map(expected).collect::<Vec<_>>());
+    // 另一个进程只完成了数据库提交，下一次同会话发布应补回缺失的完整行。
+    events
+        .append_assigning_sequence(make(session_id, 3))
+        .await
+        .unwrap();
+    host.record_event(make(session_id, 4)).await.unwrap();
+    let all = events.load(session_id, None, None).await.unwrap();
+    assert_eq!(all.len(), 5);
+    assert_eq!(read(), all.iter().map(expected).collect::<Vec<_>>());
+    events
+        .append_assigning_sequence(make(SessionId::new(), 5))
+        .await
+        .unwrap();
+    host.record_event(make(session_id, 6)).await.unwrap();
+    let all = events.load(session_id, None, None).await.unwrap();
+    assert_eq!(all.len(), 6);
+    assert_eq!(read(), all.iter().map(expected).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn contended_command_key_allows_unrelated_dispatch_and_shutdown() {
+    let workspace = tempdir().unwrap();
+    let root = tempdir().unwrap();
+    let host =
+        RuntimeHost::ephemeral_persistent_for_cwd(workspace.path(), root.path().join("runtime"))
+            .await
+            .unwrap();
+    let prompt = command(host.default_session_id(), "blocked by another dispatcher");
+    let key = host.scoped_idempotency_key(&prompt.idempotency_key);
+    let _lease = host.acquire_command_lease(&key).await.unwrap().unwrap();
+    let blocked = host.clone().handle_command(prompt);
+    tokio::pin!(blocked);
+    assert!(
+        timeout(Duration::from_millis(40), &mut blocked)
+            .await
+            .is_err()
+    );
+    let other = runtime_command(SessionId::new(), SessionCommandKind::Abort, json!({}));
+    let ack = timeout(
+        Duration::from_secs(2),
+        host.clone().handle_command(other.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(ack.command_id, other.command_id);
+    timeout(Duration::from_secs(2), host.close())
+        .await
+        .unwrap()
+        .unwrap();
+    let rejected = timeout(Duration::from_secs(1), blocked)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rejected.reason.as_deref(),
+        Some("runtime host is shutting down")
+    );
 }

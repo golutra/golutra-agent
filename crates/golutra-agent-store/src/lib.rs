@@ -984,6 +984,20 @@ impl RuntimeStore {
         projection
     }
 
+    /// 订阅前只需事务内同步更新的投影序号。投影缺失时沿用完整查询的归约语义。
+    pub async fn session_cursor(&self, session_id: SessionId) -> StoreResult<u64> {
+        let cursor = sqlx::query_scalar(
+            "SELECT last_sequence_no FROM state_projections WHERE session_id = ?",
+        )
+        .bind(session_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match cursor {
+            Some(sequence) => Ok(sequence),
+            None => Ok(self.query_state(session_id, None).await?.last_sequence_no),
+        }
+    }
+
     pub async fn query_state(
         &self,
         session_id: SessionId,
@@ -1829,7 +1843,8 @@ impl RuntimeStore {
         let row = sqlx::query(
             "SELECT EXISTS(
                  SELECT 1 FROM post_task_jobs
-                 WHERE workspace_id = ? AND status IN ('queued', 'leased', 'running')
+                 WHERE workspace_id = ? AND (status IN ('queued', 'leased', 'running')
+                   OR (pending_projection_json IS NOT NULL AND last_error IS NULL))
              ) AS has_active",
         )
         .bind(workspace_id)

@@ -1,7 +1,7 @@
 //! 显式压缩的异步执行与审计适配；预算和结果验收复用 runtime 的公共策略。
 
 use super::*;
-use golutra_agent_context::ContextBuilder;
+use golutra_agent_context::{AcceptedCompactionSummary, ContextBuilder};
 
 impl RuntimeHost {
     /// 返回完整摘要封装或明确降级原因；持久化失败独立返回，取消不安装备用历史。
@@ -13,7 +13,7 @@ impl RuntimeHost {
         timeout: Duration,
         plan: &mut CompactionSummaryPlan,
         cancellation: &CancellationToken,
-    ) -> Result<Result<String, SummaryFailure>, ClientError> {
+    ) -> Result<Result<AcceptedCompactionSummary, SummaryFailure>, ClientError> {
         let contract = provider.contract();
         loop {
             if cancellation.is_cancelled() || self.execution.shutdown.is_cancelled() {
@@ -78,9 +78,7 @@ impl RuntimeHost {
                         return Ok(Err(SummaryFailure::Cancelled));
                     }
                     match summary {
-                        Ok(text) => {
-                            return Ok(plan.envelope(&text).ok_or(SummaryFailure::StorageTooSmall));
-                        }
+                        Ok(summary) => return Ok(Ok(summary)),
                         Err(failure) if plan.retry(failure) => {}
                         Err(failure) => return Ok(Err(failure)),
                     }
@@ -227,7 +225,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let envelope = parse_compaction_summary_envelope(&result).unwrap();
+            let envelope = parse_compaction_summary_envelope(&result.into_rendered()).unwrap();
             assert!(envelope.summary.ends_with("Tests not run."));
             assert_eq!(plan.attempts(), 2);
             {

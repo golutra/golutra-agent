@@ -1194,36 +1194,10 @@ impl RuntimeHost {
             }),
         );
         event.id = replay_execution_event_id(execution)?;
-        let event_id = event.id;
-        match self.record_event(event).await {
-            Ok(()) => {}
-            Err(append_error) => {
-                // A retry can race with an earlier attempt, or rollout publication can fail
-                // after SQLite commits. In both cases the canonical event is authoritative.
-                let committed = self
-                    .storage
-                    .repositories
-                    .events
-                    .load(session_id, Some(execution.source_task_id), None)
-                    .await?;
-                if let Some(event) = find_replay_execution_event(&committed, execution) {
-                    return Ok(event.clone());
-                }
-                return Err(append_error);
-            }
-        }
-        self.storage
-            .repositories
-            .events
-            .load(session_id, Some(execution.source_task_id), None)
-            .await?
-            .into_iter()
-            .find(|event| event.id == event_id)
-            .ok_or_else(|| {
-                ClientError::TaskExecution(format!(
-                    "canonical replay event {event_id} was not readable after commit"
-                ))
-            })
+        self.commit_replay_event(event, |events| {
+            find_replay_execution_event(events, execution)
+        })
+        .await
     }
 
     async fn ensure_replay_capsule_event(
@@ -1258,34 +1232,40 @@ impl RuntimeHost {
         );
         event.turn_id = turn_id;
         event.id = replay_capsule_event_id(capsule)?;
-        let event_id = event.id;
-        match self.record_event(event).await {
-            Ok(()) => {}
-            Err(append_error) => {
-                // A retry can race with an earlier attempt, or rollout publication can fail
-                // after SQLite commits. In both cases the canonical event is authoritative.
-                let committed = self
-                    .storage
-                    .repositories
-                    .events
-                    .load(session_id, Some(capsule.source_task_id), None)
-                    .await?;
-                if let Some(event) = find_replay_capsule_event(&committed, capsule) {
-                    return Ok(event.clone());
-                }
-                return Err(append_error);
-            }
+        self.commit_replay_event(event, |events| find_replay_capsule_event(events, capsule))
+            .await
+    }
+
+    async fn commit_replay_event(
+        &self,
+        event: RuntimeEvent,
+        find: impl Fn(&[RuntimeEvent]) -> Option<&RuntimeEvent>,
+    ) -> Result<RuntimeEvent, ClientError> {
+        let (event_id, session_id, task_id) = (event.id, event.session_id, event.task_id);
+        if let Err(error) = self.record_event(event).await {
+            // 并发重试或提交后投影失败时，仍按任务内业务标识对账。
+            let committed = self
+                .storage
+                .repositories
+                .events
+                .load(session_id, task_id, None)
+                .await?;
+            return find(&committed).cloned().ok_or(error);
         }
+        // 主键不包含会话和任务归属，回读后仍须校验范围与回放记录标识。
         self.storage
-            .repositories
-            .events
-            .load(session_id, Some(capsule.source_task_id), None)
+            .store
+            .event_by_id(event_id)
             .await?
-            .into_iter()
-            .find(|event| event.id == event_id)
+            .filter(|stored| {
+                stored.id == event_id
+                    && stored.session_id == session_id
+                    && stored.task_id == task_id
+                    && find(std::slice::from_ref(stored)).is_some()
+            })
             .ok_or_else(|| {
                 ClientError::TaskExecution(format!(
-                    "canonical replay capsule event {event_id} was not readable after commit"
+                    "canonical replay event {event_id} was not readable after commit"
                 ))
             })
     }
@@ -2748,6 +2728,17 @@ mod tests {
                 .expect("evaluation state")
                 .replay_capsules,
             vec![capsule]
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_capsule_retry_cannot_adopt_a_different_sessions_event() {
+        let host = RuntimeHost::in_memory().await.expect("host");
+        let capsule = record_replay_capsule_fixture(&host).await;
+        assert!(
+            host.ensure_replay_capsule_event(SessionId::new(), None, &capsule)
+                .await
+                .is_err()
         );
     }
 

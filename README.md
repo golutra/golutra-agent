@@ -160,6 +160,14 @@ settings. Progress and final results stay simple in the normal UI, while
 explicit JSON/debug/run-bundle views provide detailed token, tool, event, and
 verification facts for troubleshooting or automation.
 
+#### Browse the web
+
+Ask the agent to open a URL and check the title or form. Both `coding` and `full` include `open_browser` without Skill or MCP setup. Calls use the local browser profile outside the shell sandbox and follow the active approval policy. Handle sign-in and verification in the browser.
+
+On macOS, the first authorized call downloads the [official Open Browser 0.3.6 package](https://github.com/seekskyworld/open-browser/releases/tag/v0.3.6) for Apple silicon or Intel if the app is missing. Golutra checks the size, SHA-256 and developer signature before installing to `/Applications/open-browser.app`. If write permission is denied, it uses `~/Applications`. Existing installations are preserved. Install manually on other platforms or to upgrade older versions. For a custom installation, set `GOLUTRA_AGENT_OPEN_BROWSER_ROOT` to the absolute directory containing `cli.mjs` and `skills/open-browser`. This disables automatic installation.
+
+Call `open`, `observe` and `act` directly. Other operations belong to `workspace`, `page`, `files` or `activity`. Use `{"method":"skill"}` to read the native guide or `{"method":"files","params":{"method":"prepareUpload","describe":true}}` to inspect upload parameters. Uploads accept an output ID or a file name and Base64 data. Local paths are unsupported.
+
 The TUI can guide first-time provider setup. Non-secret defaults may be kept in
 `$GOLUTRA_AGENT_HOME/runtime.json` (global) or `<workspace>/.golutra-agent/runtime.json`
 (project); project values override global values, session controls are in
@@ -191,6 +199,8 @@ cargo run -p golutra-agent-cli -- chat "inspect this workspace"
 cargo run -p golutra-agent-cli -- --cwd "$PWD" exec "run the checks"
 cargo run -p golutra-agent-app-server -- --addr 127.0.0.1:47831
 ```
+
+Use `golutra-agent --yolo` or `golutra-agent exec --YOLO "inspect the project"` only in a trusted environment. Both spellings let the agent run tools in the selected profile, including `open_browser`, without approval prompts. This allows file access outside the workspace and unrestricted shell commands, and disables the tool sandbox. Browser tab grants, website sign-in and operating system permissions still apply.
 
 If you pass TUI flags through Cargo, put the separator before the program
 arguments:

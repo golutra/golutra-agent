@@ -3,7 +3,7 @@
 use std::sync::Mutex;
 
 use genai::chat::{ChatFrameSink, FrameCtx, RawFrameRef};
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::Value;
 
 use crate::ProviderError;
@@ -19,17 +19,16 @@ struct CapturedState {
 
 #[derive(Deserialize)]
 struct ErrorEnvelope {
-    error: Option<Value>,
+    error: Option<IgnoredAny>,
     response: Option<ResponseError>,
     #[serde(rename = "type")]
     kind: Option<String>,
-    request_id: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct ResponseError {
     id: Option<String>,
-    error: Option<Value>,
+    error: Option<IgnoredAny>,
 }
 
 impl StreamErrorCapture {
@@ -54,28 +53,28 @@ impl StreamErrorCapture {
                     .map(|id| crate::sanitize_provider_error(id))
             });
         }
-        let error = envelope
-            .error
-            .or_else(|| envelope.response.and_then(|response| response.error));
-        let value = if let Some(error) = error {
-            serde_json::json!({"error": error, "request_id": envelope.request_id})
-        } else if envelope.kind.as_deref() == Some("error") {
-            // Only error frames need a second, bounded parse. Keep their
-            // semantic fields (status, retry_after, capacity flags, ...), while
-            // ordinary output frames still skip all unrelated payloads.
-            let Ok(value) = serde_json::from_str::<Value>(data) else {
-                return;
-            };
-            value
-        } else {
+        let nested = envelope
+            .response
+            .is_some_and(|response| response.error.is_some());
+        if state.error.is_some()
+            || (envelope.error.is_none() && !nested && envelope.kind.as_deref() != Some("error"))
+        {
+            return;
+        }
+        // 仅错误帧需要完整字段，保留外层 status、headers 和 retry_after。
+        let Ok(mut value) = serde_json::from_str::<Value>(data) else {
             return;
         };
-        if state.error.is_none() {
-            let error = crate::provider_error_from_value(&value, Some(200), &Default::default());
-            let mut metadata = error.metadata().cloned().unwrap_or_default();
-            metadata.upstream_response_id = state.response_id.clone();
-            state.error = Some(error.with_metadata(metadata));
+        if envelope.error.is_none() && nested {
+            value["error"] = value["response"]["error"].take();
+            if value.get("headers").is_none() {
+                value["headers"] = value["response"]["headers"].take();
+            }
         }
+        let error = crate::provider_error_from_value(&value, Some(200), &Default::default());
+        let mut metadata = error.metadata().cloned().unwrap_or_default();
+        metadata.upstream_response_id = state.response_id.clone();
+        state.error = Some(error.with_metadata(metadata));
     }
 
     pub(crate) fn error(&self) -> Option<ProviderError> {

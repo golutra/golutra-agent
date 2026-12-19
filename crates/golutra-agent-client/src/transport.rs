@@ -264,6 +264,13 @@ impl EmbeddedTransport {
         self.application.query_service().subscribe_live(filter)
     }
 
+    pub async fn session_cursor(&self, session_id: SessionId) -> Result<u64, ClientError> {
+        self.application
+            .query_service()
+            .session_cursor(session_id)
+            .await
+    }
+
     pub async fn list_threads(&self, limit: u32) -> Result<Vec<ThreadRecord>, ClientError> {
         self.application.session_service().list_threads(limit).await
     }

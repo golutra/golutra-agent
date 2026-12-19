@@ -67,13 +67,45 @@ fn oversized_model_summary_does_not_partially_replace_the_baseline() {
         "## Goal\n{}\n## Remaining Work\nNever drop this ending.",
         "fact ".repeat(8_000)
     );
-    assert!(!record.apply_model_summary(&oversized));
+    let baseline = parse_compaction_summary_envelope(&record.summary).unwrap();
+    let accept = |text: &str| AcceptedCompactionSummary::new(text, &baseline, u64::MAX).unwrap();
+    assert!(!record.install_model_summary(accept(&oversized)));
     assert_eq!(
         record, before,
         "failed install must preserve messages, provenance and checksum"
     );
     let complete = "## Goal\n保持 API。\n## Remaining Work\nVerify \"quoted\" paths and \\ escapes.\n## Current State and Evidence\nTests not run.";
-    assert!(record.apply_model_summary(complete));
+    for invalid in [
+        "checksum",
+        "range",
+        "source_tokens",
+        "origin",
+        "visibility",
+        "missing",
+    ] {
+        let mut invalid_record = record.clone();
+        let mut source = baseline.clone();
+        let index = record.protected_prefix_len;
+        match invalid {
+            "checksum" => source.checksum = compaction_source_checksum("other"),
+            "range" => source.source_range.end += 1,
+            "source_tokens" => source.token_counts.source += 1,
+            "origin" => invalid_record.replacement_sources[index].origin = "history".into(),
+            "visibility" => {
+                invalid_record.replacement_sources[index].visibility =
+                    ModelInputVisibility::GovernanceOnly
+            }
+            "missing" => invalid_record.replacement_messages.clear(),
+            _ => unreachable!(),
+        }
+        let before = invalid_record.clone();
+        let accepted = AcceptedCompactionSummary::new(complete, &source, u64::MAX).unwrap();
+        assert!(!invalid_record.install_model_summary(accepted), "{invalid}");
+        assert_eq!(invalid_record, before);
+    }
+    record.summary_failure = Some("prior failed attempt".into());
+    assert!(record.install_model_summary(accept(complete)));
+    assert!(record.summary_failure.is_none());
     assert_eq!(
         parse_compaction_summary_envelope(&record.summary)
             .unwrap()
@@ -88,22 +120,14 @@ fn complete_summary_budget_includes_json_escaping_and_provenance() {
     let text = "\"\\\n".repeat(120);
     let checksum = compaction_source_checksum(&text);
     let range = CompactionSourceRange { start: 0, end: 5 };
-    let rendered =
-        complete_compaction_summary_envelope(&text, range.clone(), 90, checksum.clone(), u64::MAX)
-            .unwrap();
+    let rendered = compaction_summary_envelope(&text, range, 90, checksum, u64::MAX);
+    let baseline = parse_compaction_summary_envelope(&rendered).unwrap();
     let exact_budget = estimate_tokens(&rendered);
-    assert!(
-        complete_compaction_summary_envelope(
-            &text,
-            range.clone(),
-            90,
-            checksum.clone(),
-            exact_budget - 1
-        )
-        .is_none()
-    );
-    let accepted =
-        complete_compaction_summary_envelope(&text, range, 90, checksum, exact_budget).unwrap();
+    assert!(AcceptedCompactionSummary::new(&text, &baseline, exact_budget - 1).is_none());
+    let accepted = AcceptedCompactionSummary::new(&text, &baseline, exact_budget)
+        .unwrap()
+        .into_rendered();
+    assert_eq!(accepted, rendered);
     assert_eq!(
         parse_compaction_summary_envelope(&accepted)
             .unwrap()
@@ -148,5 +172,48 @@ fn consecutive_fallbacks_preserve_tool_pairs_and_protected_prefix() {
         assert!(!calls.is_empty());
         assert_eq!(calls, results);
         assert!(record.replacement_estimated_tokens <= record.target_input_tokens);
+    }
+}
+
+#[test]
+fn property_compact_prefix_matches_full_unicode_normalization() {
+    let parts = [
+        "", "a", "\n ", "　", "中", "e\u{301}", "\t🙂", "\0", "\u{a0}",
+    ];
+    for mut index in 0..parts.len().pow(4) {
+        let mut value = String::new();
+        for _ in 0..4 {
+            value.push_str(parts[index % parts.len()]);
+            index /= parts.len();
+        }
+        let full = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        for limit in (0..=full.len() + 1).chain([usize::MAX]) {
+            assert_eq!(
+                compact_whitespace_prefix(&value, limit),
+                full.chars().take(limit).collect::<String>(),
+                "{value:?} {limit}"
+            );
+        }
+    }
+}
+
+#[test]
+fn property_fallback_keeps_recent_facts_within_budget() {
+    for line in ["", "  ", "a b", "abc d", "中文  🙂", "new\tvalue"] {
+        for budget in 0..=16 {
+            let lines = ["old".to_owned(), line.to_owned(), line.to_owned()];
+            let full = line.split_whitespace().collect::<Vec<_>>().join(" ");
+            let result = deterministic_compaction_fallback(None, &lines, budget);
+            assert!(estimate_tokens(&result) <= budget);
+            assert_eq!(
+                result,
+                deterministic_compaction_fallback(None, &lines[..2], budget)
+            );
+            if !full.is_empty() {
+                assert!(
+                    result.ends_with(&full.chars().take(budget as usize * 4).collect::<String>())
+                );
+            }
+        }
     }
 }

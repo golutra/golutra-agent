@@ -20,7 +20,6 @@ use golutra_agent_core::{
     Actor, ActorKind, CommandId, SessionId, TaskContract, TaskId, TaskReconciliationDecision,
     TaskStatus, ThreadId, TraceView, TurnId,
 };
-use golutra_agent_eval::{ExternalEvaluationRecord, external_evaluation_result_digest};
 use golutra_agent_llm::{
     ConfiguredProvider, ProviderGenerationConfig, ProviderHeaderConfig, ProviderHeaderValue,
     ProviderProtocol, ProviderReasoningEffort, provider_protocol_catalog,
@@ -44,6 +43,7 @@ use uuid::Uuid;
 
 const CLI_ACTOR_ID: &str = "golutra-agent-cli";
 
+mod evaluation;
 mod interactive_entry;
 mod mcp_server;
 
@@ -236,10 +236,10 @@ struct ExecArgs {
     /// Allow this embedded run's child tools to access the network.
     #[arg(long)]
     allow_network: bool,
-    /// Disable workspace, sensitive-path, shell and OS sandbox restrictions.
+    /// Run tools without approval, workspace, sensitive-path, shell or OS sandbox restrictions.
     /// This also requests network access; process-only execution cannot enforce
     /// OS-level network isolation.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, visible_alias = "YOLO")]
     yolo: bool,
     /// Keep the typed task outcome open for a later external evaluator.
     #[arg(long)]
@@ -1768,368 +1768,16 @@ async fn run_runtime_command(cli: Cli) -> miette::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&ack).unwrap_or_default());
             }
         },
-        Command::Eval {
-            command: evaluation,
-        } => match evaluation {
-            EvalCommand::Results => {
-                print_runtime_query(&transport, session_id, RuntimeQueryKind::EvaluationResults)
-                    .await?;
-            }
-            EvalCommand::Improvements => {
-                print_runtime_query(
-                    &transport,
-                    session_id,
-                    RuntimeQueryKind::ImprovementCandidates,
-                )
-                .await?;
-            }
-            EvalCommand::Candidates => {
-                print_runtime_query(
-                    &transport,
-                    session_id,
-                    RuntimeQueryKind::AutomationCandidates,
-                )
-                .await?;
-            }
-            EvalCommand::Regress {
-                candidate_id,
-                candidate_files,
-                candidate_digest,
-            } => {
-                let content = std::fs::read_to_string(&candidate_files).map_err(|error| {
-                    miette::miette!(
-                        "failed to read candidate files {}: {error}",
-                        candidate_files.display()
-                    )
-                })?;
-                let files: serde_json::Map<String, serde_json::Value> =
-                    serde_json::from_str(&content).map_err(|error| {
-                        miette::miette!("candidate files JSON is invalid: {error}")
-                    })?;
-                print_command_ack(
-                    &transport,
-                    command(
-                        session_id,
-                        SessionCommandKind::RunRegression,
-                        serde_json::json!({
-                            "candidate_id": candidate_id,
-                            "candidate_files": files,
-                            "candidate_digest": candidate_digest,
-                        }),
-                    ),
-                )
-                .await?;
-            }
-            EvalCommand::Review {
-                candidate_id,
-                decision,
-                reason,
-            } => {
-                print_command_ack(
-                    &transport,
-                    command(
-                        session_id,
-                        SessionCommandKind::ReviewCandidate,
-                        serde_json::json!({
-                            "candidate_id": candidate_id,
-                            "decision": decision.as_str(),
-                            "reason": reason,
-                        }),
-                    ),
-                )
-                .await?;
-            }
-            EvalCommand::Apply { candidate_id } => {
-                print_command_ack(
-                    &transport,
-                    command(
-                        session_id,
-                        SessionCommandKind::ApplyCandidate,
-                        serde_json::json!({"candidate_id": candidate_id}),
-                    ),
-                )
-                .await?;
-            }
-            EvalCommand::Rollback {
-                candidate_id,
-                reason,
-            } => {
-                print_command_ack(
-                    &transport,
-                    command(
-                        session_id,
-                        SessionCommandKind::RollbackCandidate,
-                        serde_json::json!({
-                            "candidate_id": candidate_id,
-                            "reason": reason,
-                        }),
-                    ),
-                )
-                .await?;
-            }
-            EvalCommand::RecordBenchmark { file } => {
-                let content = std::fs::read_to_string(&file).map_err(|error| {
-                    miette::miette!("failed to read benchmark {}: {error}", file.display())
-                })?;
-                let run: golutra_agent_eval::BenchmarkRun = serde_json::from_str(&content)
-                    .map_err(|error| miette::miette!("benchmark JSON is invalid: {error}"))?;
-                print_command_ack(
-                    &transport,
-                    command(
-                        session_id,
-                        SessionCommandKind::RecordBenchmark,
-                        serde_json::json!({"run": run}),
-                    ),
-                )
-                .await?;
-            }
-            EvalCommand::Ingest {
-                file,
-                artifact_base,
-            } => {
-                let artifact_base_path =
-                    evaluation_artifact_base_path(&file, artifact_base.as_deref()).map_err(
-                        |error| {
-                            miette::miette!(
-                                "failed to resolve evaluation artifact base for {}: {error}",
-                                file.display()
-                            )
-                        },
-                    )?;
-                let content = std::fs::read_to_string(&file).map_err(|error| {
-                    miette::miette!(
-                        "failed to read external evaluation {}: {error}",
-                        file.display()
-                    )
-                })?;
-                let mut value: serde_json::Value = serde_json::from_str(&content)
-                    .map_err(|error| miette::miette!("evaluation JSON is invalid: {error}"))?;
-                let task_id = value
-                    .get("source_task_id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(parse_task_id)
-                    .transpose()?
-                    .ok_or_else(|| {
-                        miette::miette!("external evaluation source_task_id is required")
-                    })?;
-                let trace = transport
-                    .complete_task_trace(TaskTraceRequest {
-                        session_id,
-                        task_id,
-                        view: TraceView::Full,
-                        cursor: None,
-                        limit: 512,
-                        wait_for_evaluation: true,
-                    })
-                    .await
-                    .map_err(|error| miette::miette!("{error}"))?;
-                let existing_binding = value
-                    .get("evaluation_id")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|evaluation_id| {
-                        trace
-                            .evaluation
-                            .external_evaluations
-                            .iter()
-                            .find(|record| record.evaluation_id == evaluation_id)
-                    })
-                    .map(|record| {
-                        (
-                            record.base_trace_digest.as_str(),
-                            record.runtime_identity.as_str(),
-                        )
-                    });
-                apply_external_evaluation_binding_defaults(
-                    &mut value,
-                    &trace.integrity.event_chain_digest,
-                    &trace.runtime_identity,
-                    existing_binding,
-                );
-                if value.get("trust").is_none() {
-                    value["trust"] = serde_json::Value::String("owner_local".to_owned());
-                }
-                value["ingested_at"] = serde_json::Value::String(chrono::Utc::now().to_rfc3339());
-                if value.get("result_digest").is_none() {
-                    value["result_digest"] = serde_json::Value::String(String::new());
-                }
-                let mut record: ExternalEvaluationRecord = serde_json::from_value(value)
-                    .map_err(|error| miette::miette!("evaluation record is invalid: {error}"))?;
-                if record.result_digest.is_empty() || record.result_digest == "auto" {
-                    record.result_digest = external_evaluation_result_digest(&record);
-                }
-                print_command_ack(
-                    &transport,
-                    command(
-                        session_id,
-                        SessionCommandKind::IngestExternalEvaluation,
-                        serde_json::json!({
-                            "record": record,
-                            "artifact_base_path": artifact_base_path,
-                        }),
-                    ),
-                )
-                .await?;
-                if let Some(destination) = opened_run_bundle.as_ref() {
-                    let receipt = RunBundleExporter::new(&transport)
-                        .refresh(destination)
-                        .await
-                        .map_err(|error| {
-                            miette::miette!(
-                                "external evaluation was ingested but run bundle refresh failed: {error}"
-                            )
-                        })?;
-                    eprintln!(
-                        "golutra run bundle observations refreshed at {}; complete: {}",
-                        destination.display(),
-                        receipt.complete
-                    );
-                }
-            }
-            EvalCommand::CompareCounterfactual { group_id } => {
-                print_command_ack(
-                    &transport,
-                    command(
-                        session_id,
-                        SessionCommandKind::CompareCounterfactual,
-                        serde_json::json!({"group_id": group_id}),
-                    ),
-                )
-                .await?;
-            }
-        },
-        Command::Campaign { command: campaign } => match campaign {
-            CampaignCommand::Run {
-                candidate_id,
-                candidate_files,
-                candidate_digest,
-                case_refs,
-                required_partitions,
-                provider_matrix,
-                seeds,
-                minimum_trusted_external_pairs,
-            } => {
-                let files = read_candidate_files(&candidate_files)?;
-                print_command_ack(
-                    &transport,
-                    command(
-                        session_id,
-                        SessionCommandKind::RunRegressionCampaign,
-                        serde_json::json!({
-                            "candidate_id": candidate_id,
-                            "candidate_files": files,
-                            "candidate_digest": candidate_digest,
-                            "case_refs": case_refs,
-                            "required_partitions": required_partitions
-                                .into_iter()
-                                .map(EvaluationPartitionArg::as_str)
-                                .collect::<Vec<_>>(),
-                            "provider_matrix": provider_matrix,
-                            "seeds": seeds,
-                            "minimum_trusted_external_pairs": minimum_trusted_external_pairs,
-                        }),
-                    ),
-                )
-                .await?;
-            }
-        },
-        Command::Evolution { command: evolution } => match evolution {
-            EvolutionCommand::Status => {
-                print_runtime_query(&transport, session_id, RuntimeQueryKind::EvolutionState)
-                    .await?;
-            }
-            EvolutionCommand::Plan {
-                objective,
-                max_generated_tasks,
-                max_selected_tasks,
-                max_tool_calls_per_task,
-                max_runtime_ms_per_task,
-            } => {
-                print_command_ack(
-                    &transport,
-                    command(
-                        session_id,
-                        SessionCommandKind::PlanEvolution,
-                        serde_json::json!({
-                            "objective": objective,
-                            "budget": {
-                                "max_generated_tasks": max_generated_tasks,
-                                "max_selected_tasks": max_selected_tasks,
-                                "max_tool_calls_per_task": max_tool_calls_per_task,
-                                "max_runtime_ms_per_task": max_runtime_ms_per_task,
-                            },
-                        }),
-                    ),
-                )
-                .await?;
-            }
-            EvolutionCommand::Run { run_id } => {
-                print_command_ack(
-                    &transport,
-                    command(
-                        session_id,
-                        SessionCommandKind::RunEvolution,
-                        serde_json::json!({"run_id": run_id}),
-                    ),
-                )
-                .await?;
-            }
-            EvolutionCommand::Skill { command: skill } => match skill {
-                EvolutionSkillCommand::Stage { candidate_id } => {
-                    print_command_ack(
-                        &transport,
-                        command(
-                            session_id,
-                            SessionCommandKind::StageSkill,
-                            serde_json::json!({"candidate_id": candidate_id}),
-                        ),
-                    )
-                    .await?;
-                }
-                EvolutionSkillCommand::Review {
-                    skill_id,
-                    decision,
-                    reason,
-                    regression_refs,
-                } => {
-                    print_command_ack(
-                        &transport,
-                        command(
-                            session_id,
-                            SessionCommandKind::ReviewSkill,
-                            serde_json::json!({
-                                "skill_id": skill_id,
-                                "decision": decision.as_str(),
-                                "reason": reason,
-                                "regression_refs": regression_refs,
-                            }),
-                        ),
-                    )
-                    .await?;
-                }
-                EvolutionSkillCommand::Install { skill_id } => {
-                    print_command_ack(
-                        &transport,
-                        command(
-                            session_id,
-                            SessionCommandKind::InstallSkill,
-                            serde_json::json!({"skill_id": skill_id}),
-                        ),
-                    )
-                    .await?;
-                }
-                EvolutionSkillCommand::Rollback { skill_id, reason } => {
-                    print_command_ack(
-                        &transport,
-                        command(
-                            session_id,
-                            SessionCommandKind::RollbackSkill,
-                            serde_json::json!({"skill_id": skill_id, "reason": reason}),
-                        ),
-                    )
-                    .await?;
-                }
-            },
-        },
+        Command::Eval { command } => {
+            evaluation::run_eval(&transport, session_id, command, opened_run_bundle.as_deref()).await?;
+        }
+        Command::Campaign { command } => {
+            let request = evaluation::campaign_request(session_id, command)?;
+            print_command_ack(&transport, request).await?;
+        }
+        Command::Evolution { command } => {
+            evaluation::run_evolution(&transport, session_id, command).await?;
+        }
         Command::Storage { command: storage } => match storage {
             StorageCommand::Status => {
                 print_runtime_query(&transport, session_id, RuntimeQueryKind::StorageStatus)
@@ -2601,16 +2249,6 @@ fn parse_turn_id(value: &str) -> miette::Result<TurnId> {
     value
         .parse()
         .map_err(|error: uuid::Error| miette::miette!("invalid turn id: {error}"))
-}
-
-fn read_candidate_files(
-    path: &std::path::Path,
-) -> miette::Result<serde_json::Map<String, serde_json::Value>> {
-    let content = std::fs::read_to_string(path).map_err(|error| {
-        miette::miette!("failed to read candidate files {}: {error}", path.display())
-    })?;
-    serde_json::from_str(&content)
-        .map_err(|error| miette::miette!("candidate files JSON is invalid: {error}"))
 }
 
 fn parse_task_id(value: &str) -> miette::Result<TaskId> {
@@ -3405,49 +3043,6 @@ async fn approval_detail(
 
 fn is_terminal_status(status: TaskStatus) -> bool {
     status.is_terminal()
-}
-
-fn evaluation_artifact_base_path(
-    file: &std::path::Path,
-    explicit_base: Option<&std::path::Path>,
-) -> std::io::Result<std::path::PathBuf> {
-    let base = explicit_base.unwrap_or_else(|| {
-        file.parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."))
-    });
-    let canonical = base.canonicalize()?;
-    if !canonical.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "evaluation artifact base must be a directory",
-        ));
-    }
-    Ok(canonical)
-}
-
-fn apply_external_evaluation_binding_defaults(
-    value: &mut serde_json::Value,
-    current_trace_digest: &str,
-    current_runtime_identity: &str,
-    existing_binding: Option<(&str, &str)>,
-) {
-    let (trace_digest, runtime_identity) =
-        existing_binding.unwrap_or((current_trace_digest, current_runtime_identity));
-    if value
-        .get("base_trace_digest")
-        .and_then(serde_json::Value::as_str)
-        .is_none_or(|value| value.is_empty() || value == "auto")
-    {
-        value["base_trace_digest"] = serde_json::Value::String(trace_digest.to_owned());
-    }
-    if value
-        .get("runtime_identity")
-        .and_then(serde_json::Value::as_str)
-        .is_none_or(|value| value.is_empty() || value == "auto")
-    {
-        value["runtime_identity"] = serde_json::Value::String(runtime_identity.to_owned());
-    }
 }
 
 fn run_plugin_command(command: &PluginCommand) -> miette::Result<()> {

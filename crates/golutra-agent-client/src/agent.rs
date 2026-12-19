@@ -224,21 +224,24 @@ impl AgentThread {
                 "turn prompt cannot be empty".to_owned(),
             ));
         }
-        let cursor = self
-            .client
-            .transport
-            .query(RuntimeQuery {
-                query_id: golutra_agent_core::QueryId::new(),
-                session_id: self.thread.session_id,
-                task_id: None,
-                kind: RuntimeQueryKind::SessionState,
-                requester: ActorKind::Sdk,
-                cursor: None,
-                timestamp: chrono::Utc::now(),
-            })
-            .await?
-            .get("last_sequence_no")
-            .and_then(Value::as_u64);
+        let cursor = match &self.client.transport {
+            RuntimeTransport::Embedded(local) => {
+                Some(local.session_cursor(self.thread.session_id).await?)
+            }
+            transport => transport
+                .query(RuntimeQuery {
+                    query_id: golutra_agent_core::QueryId::new(),
+                    session_id: self.thread.session_id,
+                    task_id: None,
+                    kind: RuntimeQueryKind::SessionState,
+                    requester: ActorKind::Sdk,
+                    cursor: None,
+                    timestamp: chrono::Utc::now(),
+                })
+                .await?
+                .get("last_sequence_no")
+                .and_then(Value::as_u64),
+        };
         let stream = self
             .client
             .transport

@@ -7,8 +7,9 @@ use golutra_agent_core::{
     FileChangeKind, FileChangeSummary, FileContentKind, FileDiffPreview, FileStateMetadata, TaskId,
     TurnChangeSummary, TurnId,
 };
-use golutra_agent_tools::{FileBeforeImage, ToolExecutionReport, redact_sensitive_text};
-use sha2::{Digest, Sha256};
+use golutra_agent_tools::{
+    FileBeforeImage, ToolExecutionReport, file_state_metadata, redact_sensitive_text, unix_mode,
+};
 use similar::{ChangeTag, TextDiff};
 
 const MAX_DIFF_FILE_BYTES: usize = 16 * 1024 * 1024;
@@ -221,7 +222,7 @@ async fn read_after_content(
             Ok(metadata) if metadata.len() <= MAX_DIFF_FILE_BYTES as u64 => {
                 match tokio::fs::read(path).await {
                     Ok(bytes) if bytes.len() <= MAX_DIFF_FILE_BYTES => {
-                        let state = state_metadata(&bytes, unix_mode(&metadata), true);
+                        let state = file_state_metadata(&bytes, unix_mode(&metadata));
                         (FileContent::Text(bytes), Some(state))
                     }
                     Ok(_) | Err(_) => (FileContent::Unavailable, None),
@@ -250,7 +251,7 @@ async fn read_after_content(
     {
         return (
             FileContent::Text(content.bytes.clone()),
-            Some(state_metadata(&content.bytes, None, true)),
+            Some(file_state_metadata(&content.bytes, None)),
         );
     }
     (FileContent::Unavailable, None)
@@ -523,36 +524,6 @@ fn build_diff_artifact(samples: &[ChangeSample]) -> Option<DiffArtifact> {
         return None;
     }
     Some(DiffArtifact { content, truncated })
-}
-
-fn state_metadata(
-    bytes: &[u8],
-    unix_mode: Option<u32>,
-    content_available: bool,
-) -> FileStateMetadata {
-    FileStateMetadata {
-        size_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-        checksum: Some(format!("sha256:{:x}", Sha256::digest(bytes))),
-        unix_mode,
-        content_kind: if std::str::from_utf8(bytes).is_ok() && !bytes.contains(&0) {
-            FileContentKind::Text
-        } else {
-            FileContentKind::Binary
-        },
-        content_available,
-    }
-}
-
-#[cfg(unix)]
-fn unix_mode(metadata: &std::fs::Metadata) -> Option<u32> {
-    use std::os::unix::fs::PermissionsExt;
-
-    Some(metadata.permissions().mode() & 0o7777)
-}
-
-#[cfg(not(unix))]
-fn unix_mode(_metadata: &std::fs::Metadata) -> Option<u32> {
-    None
 }
 
 fn utf8_prefix(value: &str, max_bytes: usize) -> &str {

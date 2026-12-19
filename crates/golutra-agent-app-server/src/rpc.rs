@@ -118,55 +118,17 @@ pub async fn serve_stdio(state: AppState) -> std::io::Result<()> {
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let mut temporary_attachment = TemporaryAttachmentGuard::new(state.clone());
-        let mut detach_notification = false;
-        let (method, response) = match serde_json::from_slice::<JsonRpcRequest>(&line) {
-            Ok(request) => {
-                let method = request.method.clone();
-                detach_notification =
-                    notification_detaches_current(&request, attachment_id.as_deref());
-                (
-                    Some(method),
-                    dispatch(
-                        &state,
-                        request,
-                        attachment_id.as_deref(),
-                        &actor,
-                        temporary_attachment.slot(),
-                    )
-                    .await,
-                )
-            }
-            Err(error) => (
-                None,
-                Some(JsonRpcResponse::error(
-                    None,
-                    -32700,
-                    format!("invalid JSON-RPC request: {error}"),
-                )),
-            ),
-        };
-        let Some(response) = response else {
-            temporary_attachment.release_unretained(None).await;
-            if detach_notification {
-                cancel_stream_tasks(std::mem::take(&mut stream_tasks)).await;
-                attachment_id = None;
-            }
+        let Some(response) = dispatch_connection(
+            &state,
+            serde_json::from_slice::<JsonRpcRequest>(&line),
+            &actor,
+            &mut attachment_id,
+            &mut stream_tasks,
+        )
+        .await
+        else {
             continue;
         };
-        if let Some(method) = method {
-            update_connection_attachment(
-                &state,
-                &mut attachment_id,
-                &method,
-                &response,
-                &mut stream_tasks,
-            )
-            .await;
-        }
-        temporary_attachment
-            .release_unretained(Some(&response))
-            .await;
         write_json_line(&writer, &response).await?;
         if let Some((attachment, thread, command_id, cursor)) = turn_stream_spec(&response) {
             let stream_transport = match state.attached_transport_id(&attachment).await {
@@ -189,12 +151,17 @@ pub async fn serve_stdio(state: AppState) -> std::io::Result<()> {
             let writer = writer.clone();
             let cancellation = stream_transport.cancellation();
             stream_tasks.push(tokio::spawn(async move {
-                let error_writer = writer.clone();
-                if let Err(error) =
-                    stream_stdio_events(stream_transport, thread, command_id, cursor, writer).await
+                if let Err(error) = stream_events(
+                    stream_transport,
+                    thread,
+                    command_id,
+                    cursor,
+                    EventOutput::Stdio(&writer),
+                )
+                .await
                 {
                     let _ = write_json_line_cancellable(
-                        &error_writer,
+                        &writer,
                         &JsonRpcNotification::new(
                             "agent/error",
                             json!({
@@ -230,55 +197,17 @@ async fn websocket_session(state: AppState, socket: WebSocket) {
             }
             continue;
         };
-        let mut temporary_attachment = TemporaryAttachmentGuard::new(state.clone());
-        let mut detach_notification = false;
-        let (method, response) = match serde_json::from_str::<JsonRpcRequest>(&text) {
-            Ok(request) => {
-                let method = request.method.clone();
-                detach_notification =
-                    notification_detaches_current(&request, attachment_id.as_deref());
-                (
-                    Some(method),
-                    dispatch(
-                        &state,
-                        request,
-                        attachment_id.as_deref(),
-                        &actor,
-                        temporary_attachment.slot(),
-                    )
-                    .await,
-                )
-            }
-            Err(error) => (
-                None,
-                Some(JsonRpcResponse::error(
-                    None,
-                    -32700,
-                    format!("invalid JSON-RPC request: {error}"),
-                )),
-            ),
-        };
-        let Some(response) = response else {
-            temporary_attachment.release_unretained(None).await;
-            if detach_notification {
-                cancel_stream_tasks(std::mem::take(&mut stream_tasks)).await;
-                attachment_id = None;
-            }
+        let Some(response) = dispatch_connection(
+            &state,
+            serde_json::from_str::<JsonRpcRequest>(&text),
+            &actor,
+            &mut attachment_id,
+            &mut stream_tasks,
+        )
+        .await
+        else {
             continue;
         };
-        if let Some(method) = method {
-            update_connection_attachment(
-                &state,
-                &mut attachment_id,
-                &method,
-                &response,
-                &mut stream_tasks,
-            )
-            .await;
-        }
-        temporary_attachment
-            .release_unretained(Some(&response))
-            .await;
         if send_ws_json(&sink, &response).await.is_err() {
             break;
         }
@@ -303,17 +232,22 @@ async fn websocket_session(state: AppState, socket: WebSocket) {
             let sink = sink.clone();
             let cancellation = stream_transport.cancellation();
             stream_tasks.push(tokio::spawn(async move {
-                let error_sink = sink.clone();
-                if let Err(error) =
-                    stream_ws_events(stream_transport, thread, command_id, cursor, sink).await
+                if let Err(error) = stream_events(
+                    stream_transport,
+                    thread,
+                    command_id,
+                    cursor,
+                    EventOutput::WebSocket(&sink),
+                )
+                .await
                 {
                     let _ = send_ws_json_cancellable(
-                        &error_sink,
+                        &sink,
                         &JsonRpcNotification::new(
                             "agent/error",
                             json!({
                                 "command_id": command_id,
-                                "error": error,
+                                "error": error.to_string(),
                             }),
                         ),
                         &cancellation,
@@ -327,6 +261,39 @@ async fn websocket_session(state: AppState, socket: WebSocket) {
     if let Some(attachment_id) = attachment_id {
         state.detach_attachment(&attachment_id).await;
     }
+}
+
+// 两种长连接共享附件生命周期。解析失败不能影响现有绑定，通知没有响应帧。
+async fn dispatch_connection(
+    state: &AppState,
+    parsed: serde_json::Result<JsonRpcRequest>,
+    actor: &Actor,
+    current: &mut Option<String>,
+    streams: &mut Vec<JoinHandle<()>>,
+) -> Option<JsonRpcResponse> {
+    let request = match parsed {
+        Ok(request) => request,
+        Err(error) => {
+            return Some(JsonRpcResponse::error(
+                None,
+                -32700,
+                format!("invalid JSON-RPC request: {error}"),
+            ));
+        }
+    };
+    let mut temporary = TemporaryAttachmentGuard::new(state.clone());
+    let detach = notification_detaches_current(&request, current.as_deref());
+    let method = request.method.clone();
+    let response = dispatch(state, request, current.as_deref(), actor, temporary.slot()).await;
+    if let Some(reply) = &response {
+        update_connection_attachment(state, current, &method, reply, streams).await;
+    }
+    temporary.release_unretained(response.as_ref()).await;
+    if detach {
+        cancel_stream_tasks(std::mem::take(streams)).await;
+        *current = None;
+    }
+    response
 }
 
 async fn dispatch(
@@ -742,7 +709,12 @@ async fn turn_start(
             .clone()
     };
     let prompt = required_string(params, "prompt")?;
-    let cursor = session_cursor(&transport, thread.session_id).await?;
+    let cursor = Some(
+        transport
+            .session_cursor(thread.session_id)
+            .await
+            .map_err(RpcDispatchError::from_client)?,
+    );
     let payload = turn_payload_from_params(params, thread.thread_id, prompt);
     let ack = transport
         .execute_operation(RuntimeOperation::SendCommand(rpc_command(
@@ -1072,39 +1044,12 @@ fn resolve_requested_attachment<'a>(
 }
 
 fn notification_detaches_current(request: &JsonRpcRequest, current: Option<&str>) -> bool {
-    if request.id.is_some() || request.method != "runtime/detach" {
-        return false;
-    }
-    let Some(current) = current else {
-        return false;
-    };
-    request
-        .params
-        .as_ref()
-        .and_then(|params| params.get("attachment_id"))
-        .and_then(Value::as_str)
-        .is_none_or(|requested| requested == current)
-}
-
-async fn session_cursor(
-    transport: &golutra_agent_client::EmbeddedTransport,
-    session_id: SessionId,
-) -> Result<Option<u64>, RpcDispatchError> {
-    let value = transport
-        .execute_operation(RuntimeOperation::Query(RuntimeQuery {
-            query_id: golutra_agent_core::QueryId::new(),
-            session_id,
-            task_id: None,
-            kind: RuntimeQueryKind::SessionState,
-            requester: ActorKind::Api,
-            cursor: None,
-            timestamp: chrono::Utc::now(),
-        }))
-        .await
-        .map_err(RpcDispatchError::from_client)?
-        .into_query()
-        .map_err(RpcDispatchError::from_client)?;
-    Ok(value.get("last_sequence_no").and_then(Value::as_u64))
+    request.jsonrpc == "2.0"
+        && request.id.is_none()
+        && request.method == "runtime/detach"
+        && current.is_some()
+        && resolve_requested_attachment(request.params.as_ref().unwrap_or(&Value::Null), current)
+            .is_ok()
 }
 
 async fn resolve_session(
@@ -1150,12 +1095,33 @@ fn turn_stream_spec(
     ))
 }
 
-async fn stream_stdio_events(
+// 仅写入和错误类型随传输变化；订阅、投影、取消及终态顺序由同一个循环维护。
+enum EventOutput<'a> {
+    Stdio(&'a Arc<Mutex<BufWriter<tokio::io::Stdout>>>),
+    WebSocket(&'a Arc<Mutex<futures_util::stream::SplitSink<WebSocket, Message>>>),
+}
+
+impl EventOutput<'_> {
+    async fn send(
+        &self,
+        event: &JsonRpcNotification,
+        cancel: &CancellationToken,
+    ) -> std::io::Result<bool> {
+        match self {
+            Self::Stdio(writer) => write_json_line_cancellable(writer, event, cancel).await,
+            Self::WebSocket(sink) => send_ws_json_cancellable(sink, event, cancel)
+                .await
+                .map_err(std::io::Error::other),
+        }
+    }
+}
+
+async fn stream_events(
     transport: crate::attachment_registry::AttachedAttachment,
     thread: AgentThreadRef,
     command_id: CommandId,
     cursor: Option<u64>,
-    writer: Arc<Mutex<BufWriter<tokio::io::Stdout>>>,
+    output: EventOutput<'_>,
 ) -> std::io::Result<()> {
     let cancellation = transport.cancellation();
     let subscription = tokio::select! {
@@ -1172,12 +1138,12 @@ async fn stream_stdio_events(
         .into_subscription()
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     let mut projector = AgentEventProjector::new(thread, Some(command_id));
-    if !write_json_line_cancellable(
-        &writer,
-        &JsonRpcNotification::new("agent/event", json!({"event": projector.thread_started()})),
-        &cancellation,
-    )
-    .await?
+    if !output
+        .send(
+            &JsonRpcNotification::new("agent/event", json!({"event": projector.thread_started()})),
+            &cancellation,
+        )
+        .await?
     {
         return Ok(());
     }
@@ -1195,7 +1161,7 @@ async fn stream_stdio_events(
         };
         let terminal = projector.is_finished();
         let notification = JsonRpcNotification::new("agent/event", json!({"event": event}));
-        if !write_json_line_cancellable(&writer, &notification, &cancellation).await? {
+        if !output.send(&notification, &cancellation).await? {
             return Ok(());
         }
         if terminal {
@@ -1207,65 +1173,6 @@ async fn stream_stdio_events(
     ))
 }
 
-async fn stream_ws_events(
-    transport: crate::attachment_registry::AttachedAttachment,
-    thread: AgentThreadRef,
-    command_id: CommandId,
-    cursor: Option<u64>,
-    sink: Arc<Mutex<futures_util::stream::SplitSink<WebSocket, Message>>>,
-) -> Result<(), String> {
-    let cancellation = transport.cancellation();
-    let subscription = tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => return Ok(()),
-        result = transport.execute_operation(RuntimeOperation::Subscribe(EventFilter {
-            session_id: thread.session_id,
-            task_id: None,
-            after_sequence_no: cursor,
-        })) => result,
-    };
-    let mut stream = subscription
-        .map_err(|error| format!("{error}"))?
-        .into_subscription()
-        .map_err(|error| format!("{error}"))?;
-    let mut projector = AgentEventProjector::new(thread, Some(command_id));
-    if !send_ws_json_cancellable(
-        &sink,
-        &JsonRpcNotification::new("agent/event", json!({"event": projector.thread_started()})),
-        &cancellation,
-    )
-    .await
-    .map_err(|error| format!("{error}"))?
-    {
-        return Ok(());
-    }
-    loop {
-        let event = tokio::select! {
-            _ = cancellation.cancelled() => return Ok(()),
-            event = stream.recv() => event,
-        };
-        let Some(event) = event else {
-            break;
-        };
-        let event = event.map_err(|error| format!("{error}"))?;
-        let Some(event) = projector.project(event) else {
-            continue;
-        };
-        let terminal = projector.is_finished();
-        let notification = JsonRpcNotification::new("agent/event", json!({"event": event}));
-        if !send_ws_json_cancellable(&sink, &notification, &cancellation)
-            .await
-            .map_err(|error| format!("{error}"))?
-        {
-            return Ok(());
-        }
-        if terminal {
-            return Ok(());
-        }
-    }
-    Err("agent event stream ended before turn completion".to_owned())
-}
-
 async fn cancel_stream_tasks(tasks: Vec<JoinHandle<()>>) {
     for task in tasks {
         task.abort();
@@ -1274,15 +1181,10 @@ async fn cancel_stream_tasks(tasks: Vec<JoinHandle<()>>) {
 }
 
 async fn reap_finished_stream_tasks(tasks: &mut Vec<JoinHandle<()>>) {
-    let mut active = Vec::with_capacity(tasks.len());
-    for task in tasks.drain(..) {
-        if task.is_finished() {
-            let _ = task.await;
-        } else {
-            active.push(task);
-        }
+    // 通常所有订阅仍在运行。保留原缓冲区，只回收已结束的任务。
+    for task in tasks.extract_if(.., |task| task.is_finished()) {
+        let _ = task.await;
     }
-    *tasks = active;
 }
 
 async fn write_json_line<T: serde::Serialize>(
@@ -1539,6 +1441,36 @@ mod tests {
             response.error.as_ref().map(|error| error.code),
             Some(-32001)
         );
+    }
+
+    #[test]
+    fn property_detach_notification_respects_protocol_and_attachment() {
+        for version in ["1.0", "2.0", ""] {
+            for method in ["runtime/detach", "runtime/info"] {
+                for target in [None, Some("bound"), Some("other")] {
+                    for has_id in [true, false] {
+                        let mut data = json!({"jsonrpc":version,"method":method});
+                        if let Some(id) = target {
+                            data["params"] = json!({"attachment_id":id});
+                        }
+                        if has_id {
+                            data["id"] = json!(1);
+                        }
+                        let req: JsonRpcRequest = serde_json::from_value(data).unwrap();
+                        let expected = version == "2.0"
+                            && method == "runtime/detach"
+                            && !has_id
+                            && target != Some("other");
+                        assert_eq!(
+                            notification_detaches_current(&req, Some("bound")),
+                            expected,
+                            "{version} {method} {target:?} {has_id}"
+                        );
+                        assert!(!notification_detaches_current(&req, None));
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]

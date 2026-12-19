@@ -291,6 +291,15 @@ async fn event_sequence_is_atomic_across_store_connections() {
     sequence_numbers.sort_unstable();
 
     assert_eq!(sequence_numbers, vec![1, 2]);
+    assert_eq!(first.session_cursor(session_id).await.unwrap(), 2);
+    assert_eq!(second.session_cursor(SessionId::new()).await.unwrap(), 0);
+    // 跨连接读到的游标应与缺失投影后从事件归约的结果一致。
+    sqlx::query("DELETE FROM state_projections WHERE session_id = ?")
+        .bind(session_id.to_string())
+        .execute(&first.pool)
+        .await
+        .unwrap();
+    assert_eq!(second.session_cursor(session_id).await.unwrap(), 2);
     assert_eq!(
         first
             .load_events(session_id, None, None)
@@ -3797,4 +3806,68 @@ async fn maintenance_reclaims_a_blob_left_behind_after_a_durable_tombstone() {
 
     assert_eq!(report.artifact_blobs_removed, 1);
     assert!(!store.artifact_blob_path(artifact.artifact_id).exists());
+}
+
+#[tokio::test]
+async fn queue_lookup_matches_history_and_rejects_mismatched_rows() {
+    use RuntimeEventType::{ProviderStreamed, TurnCancelled, TurnQueued, TurnStarted, TurnUpdated};
+    let store = RuntimeStore::in_memory().await.unwrap();
+    let events = store.repositories().events;
+    let (session, task, turn) = (SessionId::new(), TaskId::new(), TurnId::new());
+    let mut last = None;
+    for (i, kind) in [
+        ProviderStreamed,
+        TurnQueued,
+        TurnUpdated,
+        TurnStarted,
+        TurnQueued,
+        TurnCancelled,
+        TurnUpdated,
+        TurnCancelled,
+        TurnCancelled,
+        TurnCancelled,
+        ProviderStreamed,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let event = RuntimeEvent {
+            schema_version: RUNTIME_EVENT_SCHEMA_VERSION,
+            causal_context: Default::default(),
+            causal_links: Vec::new(),
+            id: EventId::new(),
+            sequence_no: 0,
+            session_id: if i == 7 { SessionId::new() } else { session },
+            turn_id: Some(if i == 8 { TurnId::new() } else { turn }),
+            task_id: Some(if i == 9 { TaskId::new() } else { task }),
+            parent_event_id: None,
+            event_type: kind,
+            timestamp: Utc::now(),
+            source: RuntimeEventSource::Runtime,
+            payload: json!({"payload": {"prompt":i}}),
+            payload_ref: None,
+            durable: true,
+        };
+        events.append_assigning_sequence(event).await.unwrap();
+        let history = events.load(session, Some(task), None).await.unwrap();
+        let expected = history.iter().rev().find(|e| {
+            e.turn_id == Some(turn)
+                && matches!(
+                    e.event_type,
+                    TurnQueued | TurnUpdated | TurnStarted | TurnCancelled
+                )
+        });
+        let actual = events
+            .latest_turn_queue_event(session, task, turn)
+            .await
+            .unwrap();
+        assert_eq!(actual.as_ref(), expected);
+        last = actual;
+    }
+    sqlx::query("UPDATE runtime_events SET event_json = json_set(event_json,'$.session_id',?) WHERE event_id=?")
+        .bind(SessionId::new().to_string()).bind(last.unwrap().id.to_string()).execute(&store.pool).await.unwrap();
+    assert!(matches!(
+        events.latest_turn_queue_event(session, task, turn).await,
+        Err(StoreError::InvalidId(_))
+    ));
 }

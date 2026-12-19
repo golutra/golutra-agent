@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use golutra_agent_core::{
-    EventId, FileChangeKind, FileChangeSummary, TaskId, TaskStatus, ToolResultStatus, TurnId,
-    UserStep, UserStepKind,
+    EventId, FileChangeKind, FileChangeSummary, TaskId, TaskStatus, ToolResultStatus,
+    ToolSummaryKind, TurnId, UserStep, UserStepKind,
 };
 use golutra_agent_protocol::{RuntimeEvent, RuntimeEventType, UserProjection, VisibleStep};
 use serde_json::Value;
@@ -564,31 +564,20 @@ impl EventOperationEntry {
             .get("arguments")
             .or_else(|| event.payload.pointer("/envelope/structured_facts"))
             .unwrap_or(&event.payload);
+        let tool_name = event
+            .payload
+            .get("tool_name")
+            .or_else(|| event.payload.pointer("/envelope/tool_name"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         Self {
             process_id: facts
                 .get("process_id")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-            terminal_wait: event
-                .payload
-                .get("tool_name")
-                .or_else(|| event.payload.pointer("/envelope/tool_name"))
-                .and_then(Value::as_str)
-                == Some("shell_session")
+            terminal_wait: tool_name == "shell_session"
                 && facts.get("action").and_then(Value::as_str) == Some("wait"),
-            tool_kind: ToolSummaryKind::from_tool_name(
-                event
-                    .payload
-                    .get("tool_name")
-                    .or_else(|| {
-                        event
-                            .payload
-                            .get("envelope")
-                            .and_then(|value| value.get("tool_name"))
-                    })
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-            ),
+            tool_kind: ToolSummaryKind::from_tool_name(tool_name),
             id: event.id,
             event_ids: vec![event.id],
             projection,
@@ -1906,15 +1895,19 @@ fn project_subagent_update(
 }
 
 fn running_tool_title(tool_name: &str) -> String {
-    match tool_name {
-        "shell" => "Running".to_owned(),
-        "shell_session" => "Waited for background terminal".to_owned(),
-        "subagent" | "delegate_task" => "Running subagent".to_owned(),
-        "read_file" => "Reading".to_owned(),
-        "list_dir" => "Listing".to_owned(),
-        "rg_search" | "symbol_search" | "find_references" => "Searching".to_owned(),
-        "write_file" | "edit_file" => "Editing".to_owned(),
-        other => format!("Calling {other}"),
+    match ToolSummaryKind::from_tool_name(tool_name) {
+        ToolSummaryKind::Read => "Reading".to_owned(),
+        ToolSummaryKind::Listed => "Listing".to_owned(),
+        ToolSummaryKind::Searched => "Searching".to_owned(),
+        ToolSummaryKind::Edited => "Editing".to_owned(),
+        ToolSummaryKind::Ran if tool_name == "shell_session" => {
+            "Waited for background terminal".to_owned()
+        }
+        ToolSummaryKind::Ran => "Running".to_owned(),
+        ToolSummaryKind::Other if matches!(tool_name, "subagent" | "delegate_task") => {
+            "Running subagent".to_owned()
+        }
+        ToolSummaryKind::Other => format!("Calling {tool_name}"),
     }
 }
 
@@ -2044,60 +2037,6 @@ fn display_file_name(path: &str) -> String {
         .to_owned()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ToolSummaryKind {
-    Read,
-    Listed,
-    Searched,
-    Edited,
-    Ran,
-    Other,
-}
-
-impl ToolSummaryKind {
-    fn is_exploration(self) -> bool {
-        matches!(self, Self::Read | Self::Listed | Self::Searched)
-    }
-    fn from_tool_name(tool_name: &str) -> Self {
-        match tool_name {
-            "read_file" => Self::Read,
-            "list_dir" => Self::Listed,
-            "rg_search" | "symbol_search" | "find_references" => Self::Searched,
-            "write_file" | "edit_file" | "apply_patch" => Self::Edited,
-            "shell" | "shell_session" => Self::Ran,
-            _ => Self::Other,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Read => "read",
-            Self::Listed => "listed",
-            Self::Searched => "searched",
-            Self::Edited => "edited",
-            Self::Ran => "ran",
-            Self::Other => "used",
-        }
-    }
-
-    fn noun(self, count: usize) -> &'static str {
-        match (self, count) {
-            (Self::Read, 1) => "file",
-            (Self::Read, _) => "files",
-            (Self::Listed, 1) => "directory",
-            (Self::Listed, _) => "directories",
-            (Self::Searched, 1) => "pattern",
-            (Self::Searched, _) => "patterns",
-            (Self::Edited, 1) => "file",
-            (Self::Edited, _) => "files",
-            (Self::Ran, 1) => "shell command",
-            (Self::Ran, _) => "shell commands",
-            (Self::Other, 1) => "other tool",
-            (Self::Other, _) => "other tools",
-        }
-    }
-}
-
 fn tool_activity_object(projection: &OperationProjection) -> Option<String> {
     let (item, details) = match projection {
         OperationProjection::ToolActivity { item, details, .. }
@@ -2132,38 +2071,17 @@ fn summarize_successful_tool_batch(entries: &[EventOperationEntry]) -> Option<Ev
         return None;
     }
 
-    let mut counts = [
-        (ToolSummaryKind::Read, Vec::new()),
-        (ToolSummaryKind::Listed, Vec::new()),
-        (ToolSummaryKind::Searched, Vec::new()),
-        (ToolSummaryKind::Edited, Vec::new()),
-        (ToolSummaryKind::Ran, Vec::new()),
-        (ToolSummaryKind::Other, Vec::new()),
-    ];
+    let mut counts = ToolSummaryKind::ORDERED.map(|kind| (kind, Vec::new()));
     let mut details = Vec::new();
     let mut expanded_details = Vec::new();
     for entry in entries {
         let item = entry.projection.item(false);
         let object = tool_activity_object(&entry.projection).unwrap_or_default();
-        let kind = match item.title.as_str() {
-            title if title == "read" || title.starts_with("read ") => ToolSummaryKind::Read,
-            title if title == "listed" || title.starts_with("listed ") => ToolSummaryKind::Listed,
-            title if title == "searched" || title.starts_with("searched ") => {
-                ToolSummaryKind::Searched
-            }
-            title if title == "edited" || title.starts_with("edited ") => ToolSummaryKind::Edited,
-            title if title == "ran" || title.starts_with("ran ") => ToolSummaryKind::Ran,
-            _ => ToolSummaryKind::Other,
-        };
-        if let Some((_, objects)) = counts.iter_mut().find(|(candidate, _)| *candidate == kind) {
-            if !object.is_empty() {
-                objects.push(object.to_owned());
-            } else {
-                objects.push(String::new());
-            }
-        }
         if !object.is_empty() {
-            details.push(object.to_owned());
+            details.push(object.clone());
+        }
+        if let Some((_, objects)) = counts.iter_mut().find(|(kind, _)| *kind == entry.tool_kind) {
+            objects.push(object);
         }
         if let OperationProjection::ToolActivity { details: extra, .. }
         | OperationProjection::FileChange { details: extra, .. } = &entry.projection
@@ -3362,6 +3280,31 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("workspace changes unknown"))
         );
+    }
+
+    #[test]
+    fn tool_batch_summary_uses_tool_names_even_with_special_terminal_titles() {
+        let turn = TurnId::new();
+        let events = ["shell_session", "shell", "apply_patch", "write_file"]
+            .into_iter().enumerate().map(|(index, name)| tool_event_on_turn(
+                index as u64 + 1, Some(turn), RuntimeEventType::ToolCompleted,
+                json!({"envelope":{"tool_call_id":ToolCallId::new(), "tool_name":name, "status":"ok",
+                    "structured_facts":{"action":"read","command":"cargo test","path":"a.txt"}}}),
+            )).collect::<Vec<_>>();
+        let entries = event_operation_entries_with_boundary(
+            &events,
+            &HashSet::new(),
+            &HashSet::new(),
+            false,
+            &HashSet::new(),
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].projection.item(false).title,
+            "edited 2 files, ran 2 shell commands"
+        );
+        assert_eq!(entries[0].event_ids.len(), 4);
+        assert_eq!(running_tool_title("apply_patch"), "Editing");
     }
 
     #[test]

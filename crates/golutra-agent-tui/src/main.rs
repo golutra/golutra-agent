@@ -181,9 +181,9 @@ struct Args {
     /// Compatibility flag; the conversation uses inline rendering by default.
     #[arg(long, global = true, hide = true)]
     inline: bool,
-    /// Disable workspace, sensitive-path, shell and OS sandbox restrictions
+    /// Run tools without approval, workspace, sensitive-path, shell or OS sandbox restrictions
     /// for prompts submitted by this TUI.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, visible_alias = "YOLO")]
     yolo: bool,
     /// Let the model own task completion or require strict completion policy.
     #[arg(long, global = true, value_enum)]
@@ -2935,28 +2935,7 @@ impl TuiApp {
                         .fork_thread(target_thread, from_turn)
                         .await
                         .map_err(|error| miette::miette!("{error}"))?;
-                    self.thread_id = thread.thread_id;
-                    self.session_id = thread.session_id;
-                    self.begin_history_replay();
-                    self.task_id = None;
-                    self.projection = None;
-                    self.developer_projection = None;
-                    self.developer_error = None;
-                    self.developer_updated_at = None;
-                    self.debug_timeline_cache.get_mut().take();
-                    self.replace_event_history(Vec::new(), false);
-                    self.activity_projection = ActivityProjection::default();
-                    self.invalidate_activity_snapshot();
-                    self.change_projection = ChangeProjection::default();
-                    self.command_messages.clear();
-                    self.transcript.local_entries.clear();
-                    self.input.reset();
-                    self.mention_completion = None;
-                    self.attachments.clear();
-                    self.selected_attachment = None;
-                    self.export_flow = None;
-                    self.reset_slash_selection();
-                    self.reset_history_window();
+                    self.replace_session_history(thread.thread_id, thread.session_id);
                     self.reset_transcript_view();
                     self.status_message =
                         format!("forked thread {}", short_id(&thread.thread_id.to_string()));
@@ -3405,44 +3384,10 @@ impl TuiApp {
     }
 
     fn start_new_session(&mut self) {
-        self.cancel_session_load();
-        self.prepared_session_history = None;
         self.handoff = None;
-        self.controller_mode = RuntimeControllerMode::Controller;
-        self.last_escape_at = None;
-        self.thread_id = ThreadId::new();
-        self.session_id = SessionId::new();
-        self.begin_history_replay();
-        self.task_id = None;
-        self.projection = None;
-        self.developer_projection = None;
-        self.developer_error = None;
-        self.developer_updated_at = None;
-        self.debug_timeline_cache.get_mut().take();
-        self.replace_event_history(Vec::new(), false);
-        self.activity_projection = ActivityProjection::default();
-        self.invalidate_activity_snapshot();
-        self.change_projection = ChangeProjection::default();
-        self.command_messages.clear();
-        self.transcript.local_entries.clear();
-        self.input.reset();
-        self.mention_completion = None;
-        self.attachments.clear();
-        self.selected_attachment = None;
-        self.export_flow = None;
-        self.reset_slash_selection();
-        self.reset_history_window();
-        self.resume_picker = None;
-        self.turn_picker = None;
-        self.backtrack_base = None;
-        self.queue_picker = None;
-        self.approval_dialog = None;
-        self.question_dialog = None;
         self.help_dialog = None;
-        self.dashboard = None;
-        self.editing_queued_turn = None;
+        self.reset_session_view(ThreadId::new(), SessionId::new());
         self.status_message = "new session".to_owned();
-        self.reset_transcript_view();
     }
 
     async fn resume_thread(
@@ -3480,11 +3425,8 @@ impl TuiApp {
         Ok(false)
     }
 
-    fn reset_session_view(&mut self, thread_id: ThreadId, session_id: SessionId) {
-        self.cancel_session_load();
-        self.prepared_session_history = None;
-        self.controller_mode = RuntimeControllerMode::Controller;
-        self.last_escape_at = None;
+    // 新建、恢复和两种分叉共享同一组历史与输入状态，弹层由各入口按需保留。
+    fn replace_session_history(&mut self, thread_id: ThreadId, session_id: SessionId) {
         self.thread_id = thread_id;
         self.session_id = session_id;
         self.begin_history_replay();
@@ -3507,6 +3449,14 @@ impl TuiApp {
         self.export_flow = None;
         self.reset_slash_selection();
         self.reset_history_window();
+    }
+
+    fn reset_session_view(&mut self, thread_id: ThreadId, session_id: SessionId) {
+        self.cancel_session_load();
+        self.prepared_session_history = None;
+        self.controller_mode = RuntimeControllerMode::Controller;
+        self.last_escape_at = None;
+        self.replace_session_history(thread_id, session_id);
         self.resume_picker = None;
         self.turn_picker = None;
         self.backtrack_base = None;
@@ -3552,28 +3502,7 @@ impl TuiApp {
             .await
             .map_err(|error| miette::miette!("fork from turn failed: {error}"))?;
         let parent_thread_id = thread.parent_thread_id;
-        self.thread_id = thread.thread_id;
-        self.session_id = thread.session_id;
-        self.begin_history_replay();
-        self.task_id = None;
-        self.projection = None;
-        self.developer_projection = None;
-        self.developer_error = None;
-        self.developer_updated_at = None;
-        self.debug_timeline_cache.get_mut().take();
-        self.replace_event_history(Vec::new(), false);
-        self.activity_projection = ActivityProjection::default();
-        self.invalidate_activity_snapshot();
-        self.change_projection = ChangeProjection::default();
-        self.command_messages.clear();
-        self.transcript.local_entries.clear();
-        self.input.reset();
-        self.mention_completion = None;
-        self.attachments.clear();
-        self.selected_attachment = None;
-        self.export_flow = None;
-        self.reset_slash_selection();
-        self.reset_history_window();
+        self.replace_session_history(thread.thread_id, thread.session_id);
         self.resume_picker = None;
         self.turn_picker = None;
         self.queue_picker = None;

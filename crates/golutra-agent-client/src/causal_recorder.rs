@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::{ClientError, RuntimeHost, context::is_history_cache_event};
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct CausalLedger {
     session_heads: HashMap<SessionId, EventId>,
     /// 只记录会改变模型上下文的事件，避免命令/遥测事件遮蔽对话分支。
@@ -39,7 +39,7 @@ impl CausalLedger {
         self.task_heads.contains_key(&task_id)
     }
 
-    fn seed(&mut self, event: &RuntimeEvent) {
+    pub(super) fn seed(&mut self, event: &RuntimeEvent) {
         self.session_heads.insert(event.session_id, event.id);
         self.seed_context_head(event);
         if let Some(task_id) = event.task_id {
@@ -57,7 +57,7 @@ impl CausalLedger {
         }
     }
 
-    fn enrich(&mut self, workspace_id: WorkspaceId, event: &mut RuntimeEvent) {
+    fn enrich(&self, workspace_id: WorkspaceId, event: &mut RuntimeEvent) {
         event.schema_version = RUNTIME_EVENT_SCHEMA_VERSION;
         // 模型历史事件直接接到活动上下文叶节点，避免 provider/tool 遥测
         // 拉长历史路径并把正常追加误判成分支；非历史事件继续沿 task 链。
@@ -85,18 +85,13 @@ impl CausalLedger {
                 .unwrap_or_default();
             synchronize_envelope_context(&mut context, event, Some(workspace_id));
             update_context_from_event(&mut context, event);
-            event.causal_context = context.clone();
-            self.task_contexts.insert(task_id, context);
+            event.causal_context = context;
             self.add_lifecycle_links(event);
-            self.task_heads.insert(task_id, event.id);
         } else {
             let mut context = event.causal_context.clone();
             synchronize_envelope_context(&mut context, event, Some(workspace_id));
             event.causal_context = context;
         }
-        self.session_heads.insert(event.session_id, event.id);
-        self.seed_context_head(event);
-        self.index_lifecycle(event);
     }
 
     fn add_lifecycle_links(&self, event: &mut RuntimeEvent) {

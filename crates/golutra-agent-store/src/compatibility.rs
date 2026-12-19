@@ -1,4 +1,4 @@
-//! Schema inspection and process leases. Only exact v7/v8 baselines can upgrade.
+//! 校验 schema 与进程租约。仅精确匹配的 v7、v8、v9 基线可升级。
 
 use crate::{StoreError, StoreResult, migrations};
 use fs2::FileExt;

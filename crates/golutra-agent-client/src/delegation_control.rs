@@ -2,7 +2,8 @@ use super::*;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use golutra_agent_core::{TaskContract, ToolResultStatus, WorkspaceChangeRequirement};
 use golutra_agent_store::ThreadRecord;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use tokio::time::Instant;
 
 const MAX_WAIT_MS: u64 = 60_000;
 
@@ -114,6 +115,10 @@ pub(super) fn has_active_operation_for(
     })
 }
 
+fn operation_priority(operation: &DelegationOperation) -> (bool, Instant) {
+    (!operation.execution_finished(), operation.created_at)
+}
+
 pub(super) async fn owned_operation(
     host: &RuntimeHost,
     parent: SessionId,
@@ -125,7 +130,7 @@ pub(super) async fn owned_operation(
         .filter(|operation| {
             operation.belongs_to(parent) && operation_session(operation) == Some(child)
         })
-        .max_by_key(|operation| (!operation.execution_finished(), operation.created_at))
+        .max_by_key(|operation| operation_priority(operation))
         .cloned()
 }
 
@@ -538,35 +543,61 @@ pub(super) async fn dispatch(
     cancellation: CancellationToken,
     action: &str,
 ) -> Result<TaskDelegationOutput, ClientError> {
-    if action == "wait" {
-        tokio::select! {
-            biased;
-            result = dispatch_uninterrupted(host, request, cancellation.clone(), action) => return result,
-            _ = parent_input(host, request.session_id) => {
-                let mut immediate = request.clone();
-                immediate.arguments["wait_ms"] = json!(0);
-                let mut output = dispatch_uninterrupted(host, &immediate, cancellation, action).await?;
-                output.structured_facts["wait_interrupted"] = json!("input");
-                return Ok(output);
-            }
-        }
-    }
-    dispatch_uninterrupted(host, request, cancellation, action).await
-}
-
-async fn dispatch_uninterrupted(
-    host: &Arc<RuntimeHost>,
-    request: &ToolRequest,
-    cancellation: CancellationToken,
-    action: &str,
-) -> Result<TaskDelegationOutput, ClientError> {
     if request.arguments.get("child_session_ids").is_some() {
         if action != "wait" || request.arguments.get("child_session_id").is_some() {
             return Err(ClientError::TaskExecution("child_session_ids is only valid for wait and cannot be combined with child_session_id".to_owned()));
         }
         return wait_many(host, request, cancellation).await;
     }
+    if action == "wait" {
+        tokio::select! {
+            biased;
+            result = dispatch_single(host, request, cancellation.clone(), action) => return result,
+            _ = parent_input(host, request.session_id) => {
+                let mut immediate = request.clone();
+                immediate.arguments["wait_ms"] = json!(0);
+                let mut output = dispatch_single(host, &immediate, cancellation, action).await?;
+                output.structured_facts["wait_interrupted"] = json!("input");
+                return Ok(output);
+            }
+        }
+    }
     dispatch_single(host, request, cancellation, action).await
+}
+
+async fn wait_targets(
+    host: &RuntimeHost,
+    parent: SessionId,
+    values: &[Value],
+) -> Result<BTreeMap<SessionId, Option<Arc<DelegationOperation>>>, ClientError> {
+    let mut targets: BTreeMap<_, Option<Arc<DelegationOperation>>> = BTreeMap::new();
+    for value in values {
+        let child = value
+            .as_str()
+            .and_then(|id| id.parse::<SessionId>().ok())
+            .ok_or_else(|| ClientError::TaskExecution("invalid child session handle".to_owned()))?;
+        targets.insert(child, None);
+    }
+    // 只扫描一次注册表，批量选取与单目标相同的当前执行。持锁期间不访问数据库。
+    {
+        let operations = host.execution.delegation_operations.lock().await;
+        for operation in operations.values().filter(|op| op.belongs_to(parent)) {
+            if let Some(child) = operation_session(operation)
+                && let Some(slot) = targets.get_mut(&child)
+                && slot
+                    .as_ref()
+                    .is_none_or(|prev| operation_priority(operation) >= operation_priority(prev))
+            {
+                *slot = Some(operation.clone());
+            }
+        }
+    }
+    for (&child, operation) in &targets {
+        if operation.is_none() {
+            owned_thread(host, parent, child).await?;
+        }
+    }
+    Ok(targets)
 }
 
 async fn wait_many(
@@ -589,76 +620,79 @@ async fn wait_many(
             ));
         }
     };
-    let mut targets = std::collections::BTreeSet::new();
-    for value in values {
-        let child = value
-            .as_str()
-            .and_then(|id| id.parse::<SessionId>().ok())
-            .ok_or_else(|| ClientError::TaskExecution("invalid child session handle".to_owned()))?;
-        if owned_operation(host, request.session_id, child)
-            .await
-            .is_none()
-        {
-            owned_thread(host, request.session_id, child).await?;
-        }
-        targets.insert(child);
-    }
+    let wait_ms = request
+        .arguments
+        .get("wait_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(MAX_WAIT_MS)
+        .min(MAX_WAIT_MS);
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let targets = wait_targets(host, request.session_id, values).await?;
     let mut waits = FuturesUnordered::new();
-    for child in &targets {
-        let mut single = request.clone();
-        single
-            .arguments
-            .as_object_mut()
-            .unwrap()
-            .remove("child_session_ids");
-        single.arguments["child_session_id"] = json!(child);
-        let cancellation = cancellation.clone();
-        waits.push(async move {
-            (
-                *child,
-                dispatch_single(host, &single, cancellation, "wait").await,
-            )
-        });
-    }
-    let mut wait_expired = false;
-    let mut observed = std::collections::BTreeMap::new();
-    while let Some((child, result)) = waits.next().await {
+    let mut observed = BTreeMap::new();
+    for (&child, operation) in &targets {
         if cancellation.is_cancelled() {
             return Err(ClientError::TaskCancelled);
         }
-        wait_expired |= result.as_ref().is_ok_and(|output| {
-            output
-                .structured_facts
-                .get("wait_expired")
-                .and_then(Value::as_bool)
-                == Some(true)
-        });
-        // 已返回的终态绑定这次 execution；重新查最新状态会被并发 resume 替换。
-        // 超时/运行中快照仍需刷新，避免 any 模式遗漏同时完成的其他子任务。
-        if result.is_err()
-            || result.as_ref().is_ok_and(|output| {
-                output
-                    .structured_facts
-                    .get("child_terminal")
-                    .and_then(Value::as_bool)
-                    == Some(true)
-            })
-        {
-            observed.insert(child, result);
+        if let Some(operation) = operation {
+            if wait_ms == 0 {
+                continue;
+            }
+            let cancellation = cancellation.clone();
+            waits.push(async move {
+                let result = operation
+                    .wait(cancellation)
+                    .await
+                    .map(|output| cancellation_observation(operation, output));
+                (child, result)
+            });
+        } else {
+            observed.insert(child, persisted_status(host, request, child).await);
         }
-        if !wait_all {
-            break;
+    }
+    // 全批只设一个计时器。父输入只中断等待，不重新选取可能已被续跑替换的执行。
+    let already_ready = observed.values().any(|result| match result {
+        Ok(output) => output.structured_facts["child_terminal"] == true,
+        Err(_) => true,
+    });
+    let mut wait_expired = false;
+    let mut interrupted = false;
+    let input = parent_input(host, request.session_id);
+    tokio::pin!(input);
+    let timer = tokio::time::sleep_until(deadline);
+    tokio::pin!(timer);
+    while wait_ms > 0 && !waits.is_empty() && (wait_all || !already_ready) {
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(ClientError::TaskCancelled),
+            _ = &mut timer => {
+                wait_expired = true;
+                break;
+            }
+            Some((child, result)) = waits.next() => {
+                observed.insert(child, result);
+                if !wait_all {
+                    break;
+                }
+            }
+            _ = &mut input => {
+                interrupted = true;
+                break;
+            }
         }
     }
     drop(waits);
-    let mut results = Vec::new();
+    let mut results = Vec::with_capacity(targets.len());
     let mut pending = Vec::new();
-    for child in targets {
-        let mut single = request.clone();
-        single.arguments["child_session_id"] = json!(child);
-        let result = match observed.remove(&child) {
-            Some(result) => result,
-            None => dispatch_single(host, &single, cancellation.clone(), "status").await,
+    for (child, operation) in targets {
+        if cancellation.is_cancelled() {
+            return Err(ClientError::TaskCancelled);
+        }
+        // 对未轮询到的目标读取原执行的 watch 快照，保留同时完成的结果。
+        let result = match (observed.remove(&child), operation) {
+            (Some(result), _) => result,
+            (None, Some(operation)) => operation_snapshot(host, child, &operation, false).await,
+            (None, None) => persisted_status(host, request, child).await,
         };
         match result {
             Ok(output) => {
@@ -685,6 +719,10 @@ async fn wait_many(
         && results
             .iter()
             .all(|result| result["facts"]["child_terminal"] == true);
+    let mut facts = json!({"child_results":results,"child_pending_ids":pending,"completed":completed,"child_terminal":terminal,"wait_expired":!pending.is_empty() && wait_expired});
+    if interrupted {
+        facts["wait_interrupted"] = json!("input");
+    }
     Ok(TaskDelegationOutput {
         status: ToolResultStatus::Ok,
         summary: format!(
@@ -693,8 +731,49 @@ async fn wait_many(
             pending.len()
         ),
         content: String::new(),
-        structured_facts: json!({"child_results":results,"child_pending_ids":pending,"completed":completed,"child_terminal":terminal,"wait_expired":!pending.is_empty() && wait_expired}),
+        structured_facts: facts,
     })
+}
+
+async fn operation_snapshot(
+    host: &RuntimeHost,
+    child: SessionId,
+    operation: &DelegationOperation,
+    cancelling: bool,
+) -> Result<TaskDelegationOutput, ClientError> {
+    let cached_result = operation.result.borrow().clone();
+    if let Some(result) = cached_result {
+        return result
+            .map(|output| cancellation_observation(operation, output))
+            .map_err(ClientError::TaskExecution);
+    }
+    let mut output = running_operation_output(operation, child, false);
+    if cancelling {
+        output.summary = "subagent cancellation requested".to_owned();
+        output.structured_facts["child_status"] = json!("aborting");
+        output.structured_facts["child_cancel_requested"] = json!(
+            operation
+                .lifecycle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .parent_cancel_requested
+        );
+    } else if !output.structured_facts["child_task_id"].is_null() {
+        // 保留运行中的任务详情，但不能把并发续跑的新任务当作本次等待的目标。
+        let state = host
+            .storage
+            .repositories
+            .projections
+            .state(child, None)
+            .await?;
+        if !state.task_status.is_terminal()
+            && state.active_task_id.is_some()
+            && output.structured_facts["child_task_id"] == json!(state.active_task_id)
+        {
+            return state_output(host, &state).await;
+        }
+    }
+    Ok(output)
 }
 
 async fn dispatch_single(
@@ -741,43 +820,16 @@ async fn dispatch_single(
         _ => {}
     }
     if let Some(operation) = &operation {
-        let cached_result = operation.result.borrow().clone();
-        if let Some(result) = cached_result {
-            return result
-                .map(|output| cancellation_observation(operation, output))
-                .map_err(ClientError::TaskExecution);
-        }
-        let mut output = running_operation_output(operation, child, false);
-        if action == "cancel" {
-            output.summary = "subagent cancellation requested".to_owned();
-            output.structured_facts["child_status"] = json!("aborting");
-            output.structured_facts["child_cancel_requested"] = json!(
-                operation
-                    .lifecycle
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .parent_cancel_requested
-            );
-        } else if host
-            .storage
-            .repositories
-            .threads
-            .by_session(child)
-            .await?
-            .is_some()
-        {
-            let state = host
-                .storage
-                .repositories
-                .projections
-                .state(child, None)
-                .await?;
-            if state.active_task_id.is_some() && !state.task_status.is_terminal() {
-                return state_output(host, &state).await;
-            }
-        }
-        return Ok(output);
+        return operation_snapshot(host, child, operation, action == "cancel").await;
     }
+    persisted_status(host, request, child).await
+}
+
+async fn persisted_status(
+    host: &RuntimeHost,
+    request: &ToolRequest,
+    child: SessionId,
+) -> Result<TaskDelegationOutput, ClientError> {
     host.reconcile_replayed_delegated_prompt(child).await?;
     let state = host
         .storage

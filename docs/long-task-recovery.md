@@ -28,7 +28,7 @@ Auxiliary semantic compaction has finite connection retries. If the model summar
 
 Provider deltas are previews. AgentLoop dispatches tools only after a complete provider response. A failed response's incomplete tool arguments never become executable calls.
 
-Response completion also respects the normalized finish reason. Text cut off by an output limit or explicitly marked for continuation stays in the same task; unsuccessful terminal states do not enter completion verification. See [continuous task execution](long-task-execution.md) for protocol mappings, continuation behavior and the tool-dispatch timing evaluation.
+Response completion also respects the normalized finish reason. Text cut off by an output limit or explicitly marked for continuation stays in the same task; unsuccessful terminal states do not enter completion verification. See [runtime contracts](runtime-contracts.md) for terminal states and retry rules.
 
 Before retrying a response that emitted text or tool previews, the runtime emits a required, durable recovery boundary. The terminal seals the first preview with `[Response interrupted; retrying]`, suppresses further retry previews for that logical request, and displays the confirmed answer when it arrives. New logical requests stream normally. This also applies to transport/provider fallback and to history rebuilt by resume. Already printed terminal scrollback is retained; no mouse capture or history erasure is used.
 
@@ -84,7 +84,7 @@ REQUEST_METHOD=GET cargo test -p golutra-agent-llm -p golutra-agent-runtime -p g
 cargo clippy -p golutra-agent-llm -p golutra-agent-runtime -p golutra-agent-client -p golutra-agent-tui --all-targets --locked -- -D warnings
 ```
 
-`REQUEST_METHOD=GET` is a test-process-only setting used to suppress automatic proxy discovery for localhost fixtures in this macOS environment. It is not a production requirement and does not change system proxy settings. This setting alone does not establish the cause of every fixture timeout; transient failures and reruns are recorded in the acceptance report.
+`REQUEST_METHOD=GET` is a test-process-only setting used to suppress automatic proxy discovery for localhost fixtures in this macOS environment. It is not a production requirement and does not change system proxy settings.
 
 The separate real-clock TCP outage soak is opt-in:
 
@@ -93,7 +93,7 @@ REQUEST_METHOD=GET GOLUTRA_AGENT_OUTAGE_SOAK_SECONDS=7200 \
   cargo test -p golutra-agent-runtime --lib real_connection_outage_soak --locked -- --ignored --nocapture
 ```
 
-This keeps the endpoint unavailable for two actual hours, restores a local HTTP/SSE server, and checks that the same logical request completes. It does not prove cloud-provider availability or multi-hour model task quality. Execution results and platform limits are recorded in the [acceptance report](long-task-recovery-acceptance.md).
+This keeps the endpoint unavailable for two actual hours, restores a local HTTP/SSE server, and checks that the same logical request completes. It does not prove cloud-provider availability or multi-hour model task quality.
 
 ## Design reference
 

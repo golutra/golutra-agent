@@ -27,6 +27,7 @@ pub(super) enum BuiltinTool {
     Shell,
     ShellSession,
     RuntimeStatus,
+    OpenBrowser,
     Subagent,
     ProcessList,
     ProcessPoll,
@@ -38,7 +39,7 @@ pub(super) enum BuiltinTool {
 
 impl BuiltinTool {
     /// 稳定的 provider 工具面；其他变体仅供 runtime 内部或回放使用。
-    pub(super) const P0_DEFAULT: [Self; 8] = [
+    pub(super) const P0_DEFAULT: [Self; 9] = [
         Self::ReadFile,
         Self::WriteFile,
         Self::EditFile,
@@ -47,6 +48,7 @@ impl BuiltinTool {
         Self::ShellSession,
         Self::Subagent,
         Self::RuntimeStatus,
+        Self::OpenBrowser,
     ];
 
     /// 为验证和回放保留的 runtime 能力，不得投影给 provider。
@@ -77,6 +79,7 @@ impl BuiltinTool {
             "shell" => Self::Shell,
             "shell_session" => Self::ShellSession,
             "runtime_status" => Self::RuntimeStatus,
+            "open_browser" => Self::OpenBrowser,
             "subagent" => Self::Subagent,
             "process_list" => Self::ProcessList,
             "process_poll" => Self::ProcessPoll,
@@ -102,6 +105,7 @@ impl BuiltinTool {
             Self::Shell => "shell",
             Self::ShellSession => "shell_session",
             Self::RuntimeStatus => "runtime_status",
+            Self::OpenBrowser => "open_browser",
             Self::Subagent => "subagent",
             Self::ProcessList => "process_list",
             Self::ProcessPoll => "process_poll",
@@ -114,6 +118,7 @@ impl BuiltinTool {
 
     pub(super) const fn side_effect_type(self) -> SideEffectType {
         match self {
+            Self::OpenBrowser => SideEffectType::ExternalSystem,
             Self::WriteFile | Self::EditFile | Self::ApplyPatch => SideEffectType::File,
             Self::Shell
             | Self::ShellSession
@@ -151,6 +156,7 @@ impl BuiltinTool {
                     | Self::ShellSession
                     | Self::Subagent
                     | Self::RuntimeStatus
+                    | Self::OpenBrowser
             ),
             parallel_read_safe: matches!(
                 self,
@@ -394,6 +400,7 @@ pub(super) fn contract(tool_name: &str, side_effect_type: SideEffectType) -> Too
             },
             "required": []
         }),
+        "open_browser" => super::open_browser::schema(),
         "shell_session" => shell_session_schema(),
         "process_list" | "runtime_status" => object_schema(&[], &[], &[]),
         "process_poll" => process_session_schema(false, true),
@@ -423,6 +430,7 @@ pub(super) fn contract(tool_name: &str, side_effect_type: SideEffectType) -> Too
         idempotency_key_policy: match side_effect_type {
             SideEffectType::None => "not_required",
             SideEffectType::File | SideEffectType::Process => "required_for_retry",
+            SideEffectType::ExternalSystem if tool_name == "open_browser" => "native_operation_id",
             SideEffectType::Network | SideEffectType::ExternalSystem => "blocked_in_p0",
         }
         .to_owned(),

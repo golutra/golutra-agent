@@ -2,7 +2,7 @@
 
 ## 文档定位
 
-本文定义并记录 Golutra 的 P3 受治理执行面：利用任务执行和开发者观察链路生成针对 agent 自身的代码候选，在隔离环境完成评估、构建、发布、监控和回滚，再由新版本承接下一轮任务。具体命令和持久化边界见 `supervisor-operations.md`，外部研究证据见 `research-self-evolving-agent-systems.md`。
+本文定义并记录 Golutra 的 P3 受治理执行面：利用任务执行和开发者观察链路生成针对 agent 自身的代码候选，在隔离环境完成评估、构建、发布、监控和回滚，再由新版本承接下一轮任务。具体命令和持久化边界见 `supervisor-operations.md`。
 
 截至 2026-07-17，P2.5 前置门禁和 P3 E0-E4 的本地控制面已经落地：`golutra-agent-supervisor`、`golutra-agent-release`、sealed `golutra-agent-eval-worker`、internal/external command producer、完整 TaskTrace ingestion、候选冻结、stable/candidate 不同二进制的 paired execution、sealed/fresh disclosure gate、OS-enforced producer/TrustedBuilder、内容寻址 release、stable/preview/canary pointer、rollback 及 `golutra-agent-launcher` 都有实现和回归测试。当前进程不会热替换自己；已有任务继续由旧版本完成，下一次 launcher 启动读取 stable pointer。复杂远端集群调度、签名/TUF 服务和 E5 meta-evolution 仍不是当前本地交付范围。
 
@@ -38,19 +38,6 @@ golutra trace --full
 ```
 
 普通 RuntimeHost 不持有 stable pointer 写权限。Supervisor 也不读取 provider credential；command producer 子进程必须位于 OS-enforced sandbox，只有 candidate worktree 和独立 scratch 的写权限，没有网络，并使用清空敏感值后的环境，只能提交候选提案。版本评测同样不读取真实 provider credential：stable/candidate worker 使用 deterministic mock、独立 home/workspace 和外层断网 sandbox。assertion、sealed 答案、Supervisor state 与 release pointer 不挂载给 worker。process-only backend、越界 worktree、timeout 和超量输出都会失败。
-
-## 对“自进化”的理解
-
-自进化不是一个永不返回的 AgentLoop，也不是让当前进程直接覆盖正在执行的二进制。它由四个不同时间尺度的循环组成：
-
-| 循环 | 作用 | 时间尺度 |
-| --- | --- | --- |
-| Task Loop | 完成一个用户或 benchmark 任务 | 秒到小时 |
-| Learning Loop | 从多条 trajectory 形成候选改进 | 多任务或按事件触发 |
-| Release Loop | 评估、构建、部署和回滚一个版本 | 分钟到天 |
-| Meta Loop | 改进候选生成和选择机制 | 多个 release epoch |
-
-“持续循环”应由持久化 scheduler 在新事实到达后创建有限 `EvolutionEpoch`。单个 epoch 必须有预算和终态，不能递归自调用直到资源耗尽。`source_version` 是硬边界：failure cluster 不跨 release 混合计数；开始 epoch 时 opportunity 的 source release 必须仍是 stable pointer，否则旧 opportunity 失效并等待新版本上的独立观察。
 
 ## 最重要的架构约束
 
@@ -575,58 +562,6 @@ Supervisor 保留独立 append-only control log，并把脱敏摘要镜像为 Ru
 | `golutra-agent-supervisor` | opportunity、有限 epoch、internal/external producer、archive、sealed/fresh gate、CLI 和 append-only control log |
 | `golutra-agent-release` | TrustedBuilder、manifest、不可变 source/bin、stable/preview/canary pointer、launcher 和 rollback |
 
-## 分阶段实施
-
-### E-1：P2.5 前置门禁
-
-- `TaskTraceBundle.complete=true`，所有缺失、redaction 和 retention loss 可解释。
-- deep evaluation 使用 durable `PostTaskJob`，进程退出后可恢复。
-- completion criteria 由客观 assertion 验证，不能只依赖“有工具 evidence”。
-- RegressionResult 引用配对 baseline/candidate execution。
-- project memory 默认 quarantine，不把单次成功直接注入后续候选上下文。
-
-任一条件未满足时，Supervisor 只能观察和生成待人工研究的 opportunity，不能自动评测、构建或发布 runtime code candidate。
-
-### E0：契约和控制面骨架（已完成）
-
-- 固定 EvolutionCandidate、Campaign、ReleaseManifest、DeploymentObservation schema。
-- 新增 Supervisor 与 append-only control log。
-- 建立正式 state schema version/migration ledger。
-- 所有部署仍人工执行。
-
-### E1：外部候选闭环（已完成 OS 隔离的本地命令 producer 范围）
-
-- External Evolver 从 developer observation bundle 生成隔离 patch。
-- 自动运行 L0/L1，人工批准 sealed evaluation 和 release。
-- Candidate archive 保存 lineage 和多目标指标。
-
-### E2：密封评测与不可变 release（已完成本地范围）
-
-- RuntimeEvaluationSuite、五类 partition、threshold-only result 和 disclosure budget。
-- stable release 与 candidate evaluation build 分别运行 sealed eval-worker；Supervisor 外部验证 workspace/trace/verification/artifact blob，手工 EvaluationInput 不构成入口。
-- TrustedBuilder、provenance、release digest、stable/preview 目录。
-- migration clone 与 rollback artifact。
-
-### E3：preview/canary/rollback（已完成稳定指针与 launcher 范围）
-
-- 本地 blue-green release pointer 与 checksum-validating launcher；不包含常驻部署编排 daemon。
-- shadow/canary observation contract、手工 promote/rollback；active-process drain、指标采集和自动回滚 scheduler 由部署调用方负责，当前 Supervisor 不伪造这些能力。
-- 只允许无不可逆 migration 的低/中风险 allowlist 代码自动发布。
-- promotion 至少需要一条当前 release 健康样本且所有 hard health gate 健康；rollback 校验 active pointer 所有权。
-
-### E4：离线内部 CandidateProducer（已完成统一 trait、命令协议与隔离边界）
-
-- Runtime Vn 在 child worktree 修改自身。
-- 与 external candidates 同门禁竞争或合并。
-- producer 本身的效果进入 archive，但无部署权限。
-- 持有 provider credential 的 RuntimeHost internal evolver 和自动 scheduler 仍是后续产品层，不属于当前离线 command adapter。
-
-### E5：开放式 archive 与 meta-evolution（后续研究范围）
-
-- Pareto + diversity + metaproductivity parent selection。
-- 候选生成器/meta-agent 可以作为独立候选演化。
-- 控制面升级继续走上一稳定控制面和人工 review lane。
-
 ## 验收场景
 
 1. 一个重复 tool output 污染问题生成 opportunity，External Evolver 产生 patch，经 regression 后 preview，但 sealed 失败而拒绝。
@@ -650,12 +585,3 @@ Supervisor 保留独立 append-only control log，并把脱敏摘要镜像为 Ru
 - 将 provider key、signing key 或 TUF root key 挂载给 candidate。
 - 对不可逆数据库迁移执行无人值守 canary。
 - 用一个没有预算和终态的 while loop 表示“持续自进化”。
-
-## 一句话结论
-
-```text
-Golutra 的可信自进化，不是让 agent 获得修改一切的权限，
-而是让内部和外部 agent 都能持续提出后继代码候选，
-再由独立、不可被本轮候选修改的评估与发布控制面，
-把真正可泛化、可回滚的改进变成下一稳定版本。
-```

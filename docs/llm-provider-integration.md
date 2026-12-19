@@ -4,7 +4,7 @@
 
 本文档定义 Golutra 真实 LLM provider 的配置、认证、凭据存储和运行时事件边界。
 
-它固化 `initial-implementation-plan.md` 的 provider-config 决策，但不替代 `runtime-contracts.md` 的 provider 硬契约。实现时优先遵守：
+Provider 实现遵循[运行时契约](runtime-contracts.md)。
 
 - runtime 只依赖 Golutra 自己的 `ProviderContract`。
 - provider native SDK / wire type 只能存在于 adapter 内。
@@ -527,45 +527,6 @@ runtime command 不承载 bearer/basic/header/query 等明文 credential value�
 
 probe 结果进入 capability matrix，但不能把一次 probe 成功当作永久保证。运行时仍要处理 401、403、429、5xx、timeout、malformed stream 和 truncated stream。
 
-## 实施计划
-
-### P0 兼容层
-
-- 已保留 `GOLUTRA_AGENT_PROVIDER_MODE=live` 快捷入口。
-- 已新增 `GOLUTRA_AGENT_PROVIDER_PROTOCOL`，协议选择优先于旧 mode 快捷入口。
-- 已将 env 读取集中到协议配置解析入口，避免运行时散落读取 key/model/baseUrl。
-- 已支持 `golutra-agent provider protocols`、`golutra-agent provider current` 和 `golutra-agent provider probe` 作为 P0 脱敏检查入口。
-- 已注册并实现 `mock`、`openai-compatible`、`openai-responses`、`anthropic`、`gemini`、`vertex-ai`、`genai` protocol catalog；adapter 只执行所选协议，不静默 fallback。
-- 增加 provider config schema 草案和脱敏 snapshot。
-- provider 错误统一写入 runtime event，避免只在 stderr 出现。
-
-### P1 provider catalog
-
-- 新增全局 provider/auth config 文件。
-- 实现 `provider list/current/use/probe/login/set-key`。
-- 引入 `ProviderCatalog`、`ProviderSelection`、`ResolvedProviderConfig`。
-- 引入 `ProviderInstallPlan`，确保 settings/env/runtime reload/probe 失败时可 rollback。
-- TUI 接入首次 provider setup，不再让真实用户面对空白 mock 前端。
-- 支持 OpenAI-compatible 自定义 endpoint。
-- 已给 OpenAI-compatible 与四类 genai native 路由增加 tool calling、probe 和 wire golden tests；OpenAI-compatible SSE streaming 与模型目录 capability discovery 已进入 runtime event 主链。
-
-### P1 SecretRef（已完成）
-
-1. `golutra-agent-auth` 已提供 `CredentialRef`、`SecretStore`、disk/environment/ephemeral backend 和内存 fake backend；disk backend 使用 owner-only 文件、跨进程锁和原子替换，内存中的 secret 使用 `secrecy` 包装。
-2. `ProviderSettings` 已升级为 v2，profile 使用 `credential_ref` 且没有明文 `env` map；v1 只在持锁的一次性 disk 迁移模块中读取，常规 resolver 不双读。
-3. `provider login/set-key/current/probe` 与 TUI review/install 已改为交互 API key 默认写 disk、CI 使用 env ref；secret/config/probe 处于同一 rollback 边界，替换成功会删除旧 disk credential。
-4. `golutra-agent-llm` 通过动态 `CredentialProvider` 在请求末端取值，401 最多进行一次强制凭据刷新和请求重试；runtime event/config 中不传递明文 secret。
-5. 测试已覆盖替代 `GOLUTRA_AGENT_HOME` 隔离、磁盘持久化、owner-only 权限、symbolic-link/损坏/超大文件拒绝、v1 disk 迁移/rollback、并发、credential replace/logout、缺失 secret、序列化和 redaction。
-
-### P2 OAuth（已完成）与动态能力
-
-1. 已增加 provider-specific `OAuthProviderDescriptor`、受审计的内置 auth catalog 和 `AuthService`，本地 fake OAuth server 覆盖动态/固定 callback、browser PKCE、额外 authorize params、nonce 与 device flow；普通 Custom Provider 不自动获得 OAuth。
-2. 已实现持久 token set、内存 access-token cache、提前刷新、401 单次强制刷新、进程内 single-flight、跨进程 refresh lock 和 refresh-token rotation。
-3. CLI `provider auth-methods/oauth-login/logout` 与 TUI `/auth` provider method picker、显式 `/auth oauth-login`、`/auth logout` 复用 `AuthService` 和 verified install/logout；OpenAI ChatGPT、xAI、GitHub Copilot使用内置 method，其他 provider 使用显式 descriptor 扩展。
-4. 已覆盖取消、state/PKCE 校验、loopback callback、deadline、`invalid_grant`、revoke、重启读取、并发 refresh、OpenID account id、Responses SSE/reasoning replay、Copilot headers 和 secret/config 泄漏测试。
-5. `genai` adapter 与 native protocol route 已完成，继续保持 adapter 反腐边界；provider model catalog auto-update 后置，更新必须可 diff、可 rollback、不可覆盖用户自定义模型。
-6. 运行中动态认证已完成：task 进入 `WaitingAuthentication`，客户端执行 SecretRef/OAuth verified install 后仅提交 request id，runtime probe 成功再恢复；取消会终止等待任务。不会通过 command/event 传输明文 credential。
-
 ## 验收标准
 
 最低可验收场景：
@@ -578,7 +539,8 @@ probe 结果进入 capability matrix，但不能把一次 probe 成功当作永�
 - runtime event、artifact、projection、debug export 中没有明文 key。
 - 重启后 provider selection 可恢复，secret 从 environment 或 `$GOLUTRA_AGENT_HOME/credentials.json` 中的 SecretRef 解析。
 - committed golden tests 不读取用户配置；专用 live env 配齐时，`just provider-live-smoke` 对目标 endpoint 发起最小真实请求。
-# Responses boundary diagnostics
+
+## Responses boundary diagnostics
 
 Successful Responses requests persist a bounded `responses_stream` metadata
 object: frame count/bytes, unparsed frame count, terminal presence, finish reason,

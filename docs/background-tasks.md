@@ -98,16 +98,7 @@ retention budget. If a report is evicted or the host restarts, durable image des
 remain, and context explicitly states that image bytes were not supplied. An artifact
 reference alone is not represented as a visual observation.
 
-## Validation coverage
-
-Regression tests cover user-input/completion races, duplicate callback and call IDs,
-late results after stop, per-batch cancellation, handoff, deadlines, context compaction,
-model-route fallback, image delivery, migration rollback, cross-host ownership, atomic
-audit/inbox rollback, and verification counts.
-
-The hosted integration test runs a real shell process, checks its side effect occurs
-once, continues the same task without model polling, and acknowledges delivery only after
-the durable provider context.
+## Subagent delivery
 
 Post-task evaluators do not own background operations or schedule ordinary Agent continuations.
 
@@ -118,11 +109,4 @@ and do not occupy the sixteen tool execution permits while waiting. The shared
 work belongs to the child's session and batch. Only the child's result
 is delivered to its parent. The old `SubagentUpdated` event remains an audit/UI fact,
 without duplicate model delivery or verification accounting for managed children.
-See [subagent controls](subagents.md) and the
-[integration validation](subagent-validation-2026-11-17.md).
-The later [delivery refactor report](subagent-delivery-refactor-2026-11-17.md)
-records passive attachment, findings coverage, final-answer publication boundaries
-and live game measurements, including failed original visual acceptance.
-
-See the [2026-11-16 validation record](background-tasks-validation-2026-11-16.md) for
-historical test results and the limitations of that environment.
+See [subagent controls](subagents.md).

@@ -216,21 +216,3 @@ findings, failure diagnostics and continuation cursors. Repeated governance and
 accounting metadata stays in durable envelopes rather than occupying each child's
 answer budget. Large findings still require explicit pagination; necessary status
 queries, reads and verification remain available.
-
-## Validation
-
-For the asynchronous integration, schema 9 migration and current regression gates,
-see [the 2026-11-17 validation report](subagent-validation-2026-11-17.md).
-For the subsequent result-delivery refactor, explicit tool profiles, assignment
-contracts and four live game samples, see the
-[delivery refactor report](subagent-delivery-refactor-2026-11-17.md).
-The real-provider measurements below are historical September results and do not
-validate the new implementation with a live model or real browser.
-
-An opt-in real-provider functional check uses isolated credentials/workspace: two background children, one explicit fork, bounded waits and a same-child resume. It verifies durable child execution records and returned sentinel facts, reports parent and whole-task usage separately, and retains owner-only evidence.
-
-The real-provider acceptance passed two overlapping background children, explicit fork findings, same-child resume and three unique execution-bound completion notices. The final run took 30.02 seconds, with 7 tools and 34,349 provider tokens across parent and children. The acceptance log retains all attempts, including preceding failures and the fixes they motivated. These are functional smoke measurements, not a statistical performance claim.
-
-Deterministic coverage includes configurable default-ten admission and slot reuse, cross-turn limits, fork ownership/checksum/current child tool contracts, current execution result attribution, notification recovery/deduplication, failed-request usage remaining unknown, worktree retention and missing/replaced checkout errors. It also retains English/Chinese contract tests, strict validation, unverified findings, read-only admission, bounded non-destructive waits, Unicode pagination, cancellation and cross-parent rejection. The final checkpoint subset passed 20 tests, the client suite passed 412, and the scripts passed 90 (including 6 acceptance-evaluator regressions). TypeScript/Python SDK checks and real local PTY tests are part of the regression gates; Windows was not exercised on this host.
-
-Final gates completed on 2026-09-16: 1,792 Rust unit/integration tests passed across staged runs, with 3 existing ignored entries retained; TypeScript SDK 9/9, Python SDK 14/14, scripts 90/90, all-targets workspace Clippy with `-D warnings`, formatting and diff whitespace checks passed. This includes 193 runtime tests, 172 tool unit tests plus 18 integrations, 359 TUI tests, 15 PTY acceptance tests and 7 driver tests. OAuth's 24 tests passed with proxy variables removed only from the test process after a proxy-bearing run timed out. The Cargo wrapper was stopped after all unit/integration groups passed because its empty rustdoc stage stalled in host loading; no executable documentation examples were found, and a successful whole-command exit is not claimed. See the acceptance report for the retained failures and exact gate accounting.

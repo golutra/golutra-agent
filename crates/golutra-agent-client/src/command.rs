@@ -247,8 +247,8 @@ impl RuntimeHost {
                 )),
             });
         }
-        let payload_size = serde_json::to_vec(&command.payload)?.len();
-        if payload_size > MAX_COMMAND_PAYLOAD_JSON_BYTES {
+        let payload = serde_json::to_vec(&command.payload)?;
+        if payload.len() > MAX_COMMAND_PAYLOAD_JSON_BYTES {
             return Ok(CommandAck {
                 command_id: command.command_id,
                 accepted: false,
@@ -257,33 +257,35 @@ impl RuntimeHost {
                 )),
             });
         }
+        let payload_digest = format!("{:x}", Sha256::digest(payload));
         let scoped_idempotency_key = self.scoped_idempotency_key(&idempotency_key);
         let session_id = command.session_id.unwrap_or(self.default_session_id);
-        self.ensure_session_in_workspace(session_id).await?;
+        // 跨进程同键等待不能占用本机所有会话共用的命令锁。
+        let starts_work = matches!(
+            &command.kind,
+            SessionCommandKind::Create | SessionCommandKind::Prompt
+        );
+        let reject_shutdown = || CommandAck {
+            command_id: command.command_id,
+            accepted: false,
+            reason: Some("runtime host is shutting down".to_owned()),
+        };
+        let _command_lease = tokio::select! {
+            biased;
+            _ = self.execution.shutdown.cancelled(), if starts_work => return Ok(reject_shutdown()),
+            lease = self.acquire_command_lease(&scoped_idempotency_key) => lease?,
+        };
         let _command_guard = self.execution.command_mutex.lock().await;
-        if self.execution.shutdown.is_cancelled()
-            && matches!(
-                &command.kind,
-                SessionCommandKind::Create | SessionCommandKind::Prompt
-            )
-        {
-            return Ok(CommandAck {
-                command_id: command.command_id,
-                accepted: false,
-                reason: Some("runtime host is shutting down".to_owned()),
-            });
+        if starts_work && self.execution.shutdown.is_cancelled() {
+            return Ok(reject_shutdown());
         }
-        let _command_lease = self.acquire_command_lease(&scoped_idempotency_key).await?;
+        self.ensure_session_in_workspace(session_id).await?;
         let command_id = command.command_id;
         let provisional_ack = CommandAck {
             command_id,
             accepted: true,
             reason: Some(PROVISIONAL_COMMAND_ACK_REASON.to_owned()),
         };
-        let payload_digest = format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&command.payload)?)
-        );
         match self
             .claim_command_journal(
                 &scoped_idempotency_key,
@@ -1405,25 +1407,18 @@ impl RuntimeHost {
         task_id: TaskId,
         turn_id: TurnId,
     ) -> Result<Option<Value>, ClientError> {
-        let events = self
+        let event = self
             .storage
             .repositories
             .events
-            .load(session_id, Some(task_id), None)
+            .latest_turn_queue_event(session_id, task_id, turn_id)
             .await?;
-        let mut payload = None;
-        for event in events.iter().filter(|event| event.turn_id == Some(turn_id)) {
-            match event.event_type {
-                RuntimeEventType::TurnQueued | RuntimeEventType::TurnUpdated => {
-                    payload = event.payload.get("payload").cloned();
-                }
-                RuntimeEventType::TurnStarted | RuntimeEventType::TurnCancelled => {
-                    payload = None;
-                }
-                _ => {}
+        Ok(event.and_then(|mut event| match event.event_type {
+            RuntimeEventType::TurnQueued | RuntimeEventType::TurnUpdated => {
+                event.payload.as_object_mut()?.remove("payload")
             }
-        }
-        Ok(payload)
+            _ => None,
+        }))
     }
 
     async fn handle_reconcile_task_command(
@@ -2329,14 +2324,7 @@ impl RuntimeHost {
         event: RuntimeEvent,
     ) -> Result<bool, ClientError> {
         let _writer = self.execution.event_writer.lock().await;
-        let causal_before = self.execution.causal_ledger.lock().await.clone();
-        let event = match self.prepare_canonical_event(event).await {
-            Ok(event) => event,
-            Err(error) => {
-                *self.execution.causal_ledger.lock().await = causal_before;
-                return Err(error);
-            }
-        };
+        let event = self.prepare_canonical_event(event).await?;
         let committed = match mutation {
             ThreadMetadataMutation::Upsert => self
                 .storage
@@ -2353,14 +2341,7 @@ impl RuntimeHost {
                     .await
             }
         };
-        let Some(event) = (match committed {
-            Ok(event) => event,
-            Err(error) => {
-                *self.execution.causal_ledger.lock().await = causal_before;
-                return Err(error.into());
-            }
-        }) else {
-            *self.execution.causal_ledger.lock().await = causal_before;
+        let Some(event) = committed? else {
             return Ok(false);
         };
         self.publish_committed_event(event).await?;
@@ -2450,7 +2431,7 @@ impl RuntimeHost {
         let resource_prefix = match command.payload.get("resource_prefix") {
             None | Some(Value::Null) => None,
             Some(Value::String(prefix))
-                if !prefix.is_empty() && prefix.chars().count() <= 2_048 =>
+                if golutra_agent_policy::valid_approval_resource_prefix(prefix) =>
             {
                 Some(prefix.clone())
             }
@@ -2820,7 +2801,7 @@ impl RuntimeHost {
                     summary_attempts = summary_plan.attempts();
                     match result {
                         Ok(model_summary) => {
-                            summary = model_summary;
+                            summary = model_summary.into_rendered();
                             strategy = "model_summary";
                             summary_failure = None;
                         }

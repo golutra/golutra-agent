@@ -140,7 +140,7 @@ async fn exec_and_exec_resume_work_across_independent_processes() {
         workspace.path(),
         &info,
         &token,
-        &["exec", "resume", &thread_id, "--yolo", "reply again"],
+        &["exec", "resume", &thread_id, "--YOLO", "reply again"],
     )
     .await;
     assert!(resumed.status.success(), "exec resume failed: {resumed:?}");

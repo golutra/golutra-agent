@@ -2,12 +2,6 @@
 
 自动压缩和 `/compact` 共用 runtime 的 `CompactionSummaryPlan`。context crate 负责历史区间、保留消息、摘要封装和预算内安装；runtime/client 分别负责执行请求及同步/异步审计。协议适配器只提供标准化的响应和结束原因，不维护各自的压缩策略。
 
-## 本次修复依据
-
-2026-09-22 提供的会话中，四次摘要请求都以 `length` 结束，实际输出均为 2024 token，随后使用 `fallback_facts_tail`。输入 usage 分别为 89847、83006、86588、89421 token；四次请求合计约 99 秒。原请求把最多 2048 token 的摘要保存额度扣除消息开销后直接作为模型输出上限，提示词未告知目标篇幅。
-
-这不是整个一小时任务的唯一或主要根因；执行完成与验证纠偏循环属于独立修复。四次摘要都失败也不能证明之后的每次重复工具调用由摘要丢失导致。
-
 ## 三种预算
 
 | 预算 | 默认行为 |
@@ -18,7 +12,7 @@
 
 生成额度给正文与可能计入输出的推理 token 留余量，不等于要求模型写满该额度。不同协议的 usage 归一化保持不变，不从可见文本长度推断 reasoning usage。
 
-本地 token 仍使用项目现有字符估算，不等同于模型 tokenizer。日志中四次摘要输入估算约 40–43K，而上游 usage 约 83–90K；本次未替换全项目 tokenizer。最终真实服务上的语义保留率与最佳默认预算仍需实测，4K/8K 是当前有界默认值，不是普遍最优值。
+本地 token 仍使用项目现有字符估算，不等同于模型 tokenizer。
 
 ## 生成、验收与安装
 
@@ -50,21 +44,3 @@
 - `summary_attempts`：准备并执行的逻辑摘要请求次数，通常为 0、1 或 2；不等同于底层 HTTP 连接重试次数。
 - `summary_failure`：最终降级原因；模型摘要成功时为 null。每次失败的 provider 结束原因和真实错误仍保留在相应事件中。
 - `compaction_id`：本次压缩 attempt 的身份；`CompactionStarted`、`CompactionFailed`、`CompactionCompleted` 以及 baseline artifact 使用同一值，resume 或审计不需要按相邻事件猜测生命周期。
-
-## 验证边界
-
-回归覆盖自动/显式压缩、截断后恢复、持续截断、正常结束但保存超限、空回复与异常结束、用户取消、模型输出上限、小输入窗口、JSON 转义、连续四次备用压缩和工具配对。既有跨多次压缩、追加要求和断网恢复组合测试继续运行。
-
-协议策略测试使用归一化的受控 provider 响应，覆盖 OpenAI Chat/Responses、Anthropic、Gemini、Vertex 和 rust-genai 的共同入口；不把这些测试称作各厂商云端实测。原 session 的 JSONL 仅包含请求 artifact 引用，不包含完整请求正文，因此本轮日志核查不是原始项目或真实模型重跑。
-
-可运行：
-
-```sh
-cargo test -p golutra-agent-context -p golutra-agent-runtime -p golutra-agent-client --locked
-cargo clippy -p golutra-agent-context -p golutra-agent-runtime -p golutra-agent-client --all-targets --locked -- -D warnings
-cargo fmt --all -- --check
-```
-
-2026-09-22 macOS ARM64 本机验收：context 36、runtime 260、client 429 项通过；原有人工断网 soak 1 项保持忽略。另运行 provider golden 的 HTTP/SSE 协议回归 35 项，全部通过。三个修改 crate 的 all-targets Clippy（`-D warnings`）、格式与差异检查通过。共 760 项通过，未调用真实上游模型。
-
-回归中同步修正了一条 client 的旧状态断言：best-effort 写入任务执行为 Completed，验证记录仍为 Partial，与此前完成判定修复一致。取消夹具最初把历史命名为静态 contributor，未进入压缩分支；改为实际历史来源后验证取消不提交压缩边界，没有放宽生产断言。

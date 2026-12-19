@@ -25,19 +25,21 @@ async fn subagent_wait_is_interrupted_by_input_without_cancelling_child() {
         .await
         .unwrap();
     let backend = RuntimeTaskDelegationBackend::new(Arc::downgrade(&host));
-    let request = request(
-        task.session_id,
+    for arguments in [
         json!({"action":"wait","child_session_id":child,"wait_ms":60000}),
-    );
-    let output = timeout(
-        Duration::from_secs(1),
-        backend.delegate(&request, CancellationToken::new()),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(output.structured_facts["wait_interrupted"], "input");
-    assert!(!operation.cancellation().is_cancelled());
+        json!({"action":"wait","child_session_ids":[child,child],"wait_ms":60000}),
+    ] {
+        let call = request(task.session_id, arguments);
+        let output = timeout(
+            Duration::from_secs(1),
+            backend.delegate(&call, CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(output.structured_facts["wait_interrupted"], "input");
+        assert!(!operation.cancellation().is_cancelled());
+    }
     operation.force_stop();
     host.clear_task_control(task.session_id, task.task_id).await;
     host.close().await.unwrap();
@@ -114,6 +116,88 @@ async fn operation(host: &RuntimeHost, parent: SessionId) -> (SessionId, Arc<Del
         .await
         .insert(child.to_string(), operation.clone());
     (child, operation)
+}
+
+#[tokio::test]
+async fn delegation_control_wait_1024_handles_preserves_order_and_pending_identity() {
+    let host = RuntimeHost::in_memory().await.unwrap();
+    let parent = host.default_session_id();
+    let mut ids = Vec::new();
+    let mut pending = Vec::new();
+    for index in 0..1024 {
+        let (id, op) = operation(&host, parent).await;
+        ids.push(id);
+        if index % 2 == 0 {
+            op.complete(&Ok(result(id, "completed")));
+        } else {
+            pending.push(id);
+        }
+    }
+    ids.sort();
+    pending.sort();
+    let call = request(
+        parent,
+        json!({"action":"wait","child_session_ids":ids.iter().rev().collect::<Vec<_>>(),"wait_ms":0}),
+    );
+    let output = control::dispatch(&host, &call, CancellationToken::new(), "wait")
+        .await
+        .unwrap();
+    let facts = output.structured_facts;
+    let results = facts["child_results"].as_array().unwrap();
+    assert_eq!(results.len(), ids.len());
+    for (row, id) in results.iter().zip(ids) {
+        assert_eq!(row["child_session_id"], json!(id));
+        assert_eq!(
+            row["facts"]["child_terminal"],
+            pending.binary_search(&id).is_err()
+        );
+    }
+    assert_eq!(facts["child_pending_ids"], json!(pending));
+    assert_eq!(facts["wait_expired"], false);
+    for op in host.execution.delegation_operations.lock().await.values() {
+        assert!(!op.cancellation().is_cancelled());
+        op.force_stop();
+    }
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn delegation_control_wait_any_refreshes_the_bound_execution_even_after_resume() {
+    let host = RuntimeHost::in_memory().await.unwrap();
+    let parent = host.default_session_id();
+    let (first, first_op) = operation(&host, parent).await;
+    let (second, second_op) = operation(&host, parent).await;
+    let call = request(
+        parent,
+        json!({"action":"wait","child_session_ids":[first,second],"wait_ms":60000}),
+    );
+    let waiting = control::dispatch(&host, &call, CancellationToken::new(), "wait");
+    tokio::pin!(waiting);
+    // 同一个 poll 间隔里两个目标同时完成且都被续跑，不能用新执行覆盖旧终态。
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    let mut resumed = Vec::new();
+    for (id, original) in [(first, first_op), (second, second_op)] {
+        original.complete(&Ok(result(id, "completed")));
+        let next = Arc::new(DelegationOperation::new(parent, CancellationToken::new()));
+        next.lifecycle.lock().unwrap().child_session_id = Some(id);
+        host.execution
+            .delegation_operations
+            .lock()
+            .await
+            .insert(id.to_string(), next.clone());
+        resumed.push(next);
+    }
+    let output = timeout(Duration::from_secs(1), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(output.structured_facts["child_pending_ids"], json!([]));
+    assert_eq!(output.structured_facts["completed"], true);
+    for op in resumed {
+        assert!(!op.cancellation().is_cancelled());
+        op.force_stop();
+    }
+    host.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -210,7 +294,7 @@ async fn published_result_is_available_before_notification_cleanup_and_survives_
     let host = RuntimeHost::in_memory().await.unwrap();
     let parent = host.default_session_id();
     let (child, operation) = operation(&host, parent).await;
-    let notice_lock = host.execution.delegation_notification_lock.lock().await;
+    let notice_lock = notifications::publication_guard(&host, parent).await;
     let owner = tokio::spawn(std::future::pending::<()>());
     operation.set_owner_abort(owner.abort_handle());
     operation.publish_result(&Ok(result(child, "partial")));
@@ -352,6 +436,42 @@ async fn multi_wait_timeout_cancellation_and_foreign_handles_do_not_cancel_child
     assert!(!second_op.cancellation().is_cancelled());
     first_op.complete(&Ok(result(first, "cancelled")));
     second_op.complete(&Ok(result(second, "cancelled")));
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn completion_notifications_serialize_per_parent_without_blocking_other_parents() {
+    let host = RuntimeHost::in_memory().await.unwrap();
+    let parent = host.default_session_id();
+    let other = SessionId::new();
+    let call = request(parent, json!({"task":"first"}));
+    let independent = request(other, json!({"task":"second"}));
+    let output = Ok(result(SessionId::new(), "completed"));
+    let notice_lock = notifications::publication_guard(&host, parent).await;
+    let blocked = notifications::publish(&host, &call, &output);
+    tokio::pin!(blocked);
+    assert!(futures_util::poll!(&mut blocked).is_pending());
+
+    // 触发空闲发布锁回收，仍在等待的父会话必须使用原锁。
+    for _ in 0..64 {
+        drop(notifications::publication_guard(&host, SessionId::new()).await);
+    }
+    let duplicate = notifications::publish(&host, &call, &output);
+    tokio::pin!(duplicate);
+    assert!(futures_util::poll!(&mut duplicate).is_pending());
+    timeout(
+        Duration::from_secs(2),
+        notifications::publish(&host, &independent, &output),
+    )
+    .await
+    .expect("independent parent must be able to publish")
+    .unwrap();
+    assert_eq!(notifications::load(&host, other).await.unwrap().len(), 1);
+    assert!(notifications::load(&host, parent).await.unwrap().is_empty());
+
+    drop(notice_lock);
+    tokio::try_join!(blocked, duplicate).unwrap();
+    assert_eq!(notifications::load(&host, parent).await.unwrap().len(), 1);
     host.close().await.unwrap();
 }
 

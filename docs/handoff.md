@@ -46,11 +46,3 @@ POST /threads/{source_thread_id}/handoff
 ```
 
 响应分别为 `{"kind":"draft","draft":"..."}`、`{"kind":"cancelled"}` 或 `{"kind":"created","thread":{...}}`。创建重试必须保持目标两个 ID 及草稿一致。provider 覆盖仅接受 `provider_profile`、`provider_model`、`provider_generation_config`；其余执行或权限字段忽略。
-
-## 验证范围
-
-自动化回归覆盖完整摘要及截断重试、旧压缩边界、默认/自定义目标、无工具/无自动发送、创建幂等与原子性、取消先到、中文多行编辑、原生选择模式、错误及过期结果隔离、未发送草稿恢复、小窗口光标、HTTP 认证及路由。
-
-2026-09-22 本地验证：store/client/TUI/app-server 的 lib/bin 回归累计 1,020 项通过，其中 13 项为 handoff 专项；all-targets Clippy、格式和 diff 检查通过。
-
-生成测试使用受控 `LlmProvider`；未使用用户凭据调用真实上游模型，未宣称真实模型摘要质量或不同平台终端实机验收已完成。

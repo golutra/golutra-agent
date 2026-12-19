@@ -2,11 +2,10 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
-use fs2::FileExt;
 use golutra_agent_core::{SessionId, ThreadId};
 use golutra_agent_protocol::RuntimeEvent;
 use golutra_agent_store::ThreadRecord;
@@ -127,71 +126,167 @@ pub(crate) fn is_sensitive_rollout_key(key: &str) -> bool {
         || normalized.ends_with("_password")
 }
 
-pub(crate) fn append_rollout_line(path: &Path, line: &[u8]) -> Result<(), ClientError> {
-    append_rollout_line_with_sync(path, line, true)
+/// 锁使用独立文件，替换 JSONL 后仍然保护同一条线程。
+pub(crate) struct RolloutWriter {
+    path: PathBuf,
+    _lock: File,
 }
 
-/// Append a projection after its canonical SQLite event is durable. High
-/// frequency execution events do not need a second fsync; terminal/control
-/// events continue using `append_rollout_line` for crash-visible boundaries.
-pub(crate) fn append_rollout_line_relaxed(path: &Path, line: &[u8]) -> Result<(), ClientError> {
-    append_rollout_line_with_sync(path, line, false)
-}
-
-fn append_rollout_line_with_sync(path: &Path, line: &[u8], sync: bool) -> Result<(), ClientError> {
-    let parent = path.parent().ok_or_else(|| {
-        ClientError::Io(format!("rollout path has no parent: {}", path.display()))
-    })?;
-    ensure_private_dir(parent)?;
-    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-        return Err(ClientError::Io(format!(
-            "rollout file cannot be a symbolic link: {}",
-            path.display()
-        )));
+impl RolloutWriter {
+    pub(crate) async fn acquire(path: PathBuf) -> Result<Self, ClientError> {
+        let (path, lock) = super::run_blocking(move || {
+            let parent = path.parent().ok_or_else(|| {
+                ClientError::Io(format!("rollout path has no parent: {}", path.display()))
+            })?;
+            ensure_private_dir(parent)?;
+            let lock = open_rollout_lock(&path)?;
+            Ok::<_, ClientError>((path, lock))
+        })
+        .await??;
+        super::wait_for_file_lock(&lock, &path).await?;
+        Ok(Self { path, _lock: lock })
     }
-    let lock = lock_rollout_file(path)?;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|error| ClientError::Io(format!("{}: {error}", path.display())))?;
-    set_owner_only_file(path)?;
-    file.write_all(line)
-        .and_then(|()| file.write_all(b"\n"))
-        .and_then(|()| file.flush())
-        .and_then(|()| if sync { file.sync_data() } else { Ok(()) })
-        .map_err(|error| ClientError::Io(format!("{}: {error}", path.display())))?;
-    FileExt::unlock(&lock).map_err(|error| ClientError::Io(format!("{}: {error}", path.display())))
-}
 
-pub(crate) fn rebuild_rollout_file(path: &Path, lines: &[Vec<u8>]) -> Result<(), ClientError> {
-    let parent = path.parent().ok_or_else(|| {
-        ClientError::Io(format!("rollout path has no parent: {}", path.display()))
-    })?;
-    ensure_private_dir(parent)?;
-    let lock = lock_rollout_file(path)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|error| ClientError::Io(format!("{}: {error}", parent.display())))?;
-    for line in lines {
+    /// 末行相同表示重建已包含本事件。遇到跨会话跳号再查询 SQLite。
+    pub(crate) async fn append(
+        self,
+        mut line: Vec<u8>,
+        sequence: u64,
+        session: SessionId,
+        sync: bool,
+        events: &golutra_agent_store::EventRepository,
+    ) -> Result<(), ClientError> {
+        let gap = super::run_blocking(move || {
+            let (mut file, tail) = self.open_tail()?;
+            if tail == line {
+                return Ok::<_, ClientError>(None);
+            }
+            #[derive(Deserialize)]
+            struct Cursor {
+                session_id: SessionId,
+                sequence_no: u64,
+            }
+            let previous = if tail.is_empty() {
+                0
+            } else {
+                let cursor: Cursor = serde_json::from_slice(&tail)?;
+                if cursor.session_id != session || cursor.sequence_no >= sequence {
+                    return Err(ClientError::Io(
+                        "rollout cursor conflicts with committed event".into(),
+                    ));
+                }
+                cursor.sequence_no
+            };
+            line.push(b'\n');
+            if previous.saturating_add(1) == sequence {
+                self.write(&mut file, &line, sync)?;
+                Ok(None)
+            } else {
+                Ok(Some((self, file, line, previous)))
+            }
+        })
+        .await??;
+        if let Some((writer, mut file, line, previous)) = gap {
+            if events
+                .has_events_between(session, previous, sequence)
+                .await?
+            {
+                return Err(ClientError::Io("missing committed rollout events".into()));
+            }
+            super::run_blocking(move || writer.write(&mut file, &line, sync)).await??;
+        }
+        Ok(())
+    }
+
+    fn open_tail(&self) -> Result<(File, Vec<u8>), ClientError> {
+        let path = &self.path;
+        let io = |error| ClientError::Io(format!("{}: {error}", path.display()));
+        if fs::symlink_metadata(path)
+            .map_err(io)?
+            .file_type()
+            .is_symlink()
+        {
+            return Err(ClientError::Io(format!(
+                "rollout file cannot be a symbolic link: {}",
+                path.display()
+            )));
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(path)
+            .map_err(io)?;
+        set_owner_only_file(path)?;
+        let tail = last_rollout_line(&mut file).map_err(io)?;
+        Ok((file, tail))
+    }
+
+    fn write(&self, file: &mut File, line: &[u8], sync: bool) -> Result<(), ClientError> {
+        let io = |error| ClientError::Io(format!("{}: {error}", self.path.display()));
+        file.write_all(line).map_err(io)?;
+        if sync {
+            file.sync_data().map_err(io)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn replace(self, lines: &[Vec<u8>]) -> Result<(), ClientError> {
+        let path = &self.path;
+        let parent = path.parent().expect("parent checked when acquiring writer");
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)
+            .map_err(|error| ClientError::Io(format!("{}: {error}", parent.display())))?;
+        for line in lines {
+            temporary
+                .write_all(line)
+                .and_then(|()| temporary.write_all(b"\n"))
+                .map_err(|error| ClientError::Io(format!("{}: {error}", path.display())))?;
+        }
         temporary
-            .write_all(line)
-            .and_then(|()| temporary.write_all(b"\n"))
+            .as_file()
+            .sync_all()
             .map_err(|error| ClientError::Io(format!("{}: {error}", path.display())))?;
+        set_owner_only_file(temporary.path())?;
+        temporary
+            .persist(path)
+            .map_err(|error| ClientError::Io(format!("{}: {}", path.display(), error.error)))?;
+        set_owner_only_file(path)?;
+        sync_runtime_directory(parent)
     }
-    temporary
-        .as_file()
-        .sync_all()
-        .map_err(|error| ClientError::Io(format!("{}: {error}", path.display())))?;
-    set_owner_only_file(temporary.path())?;
-    temporary
-        .persist(path)
-        .map_err(|error| ClientError::Io(format!("{}: {}", path.display(), error.error)))?;
-    set_owner_only_file(path)?;
-    sync_runtime_directory(parent)?;
-    FileExt::unlock(&lock).map_err(|error| ClientError::Io(format!("{}: {error}", path.display())))
 }
 
-pub(crate) fn lock_rollout_file(path: &Path) -> Result<File, ClientError> {
+// 限制反向读取范围，避免损坏文件导致无界分配。跨会话的全局序号允许跳号。
+fn last_rollout_line(file: &mut File) -> std::io::Result<Vec<u8>> {
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut size = 4096_usize;
+    loop {
+        let start = len.saturating_sub(size as u64);
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = vec![0; (len - start) as usize];
+        file.read_exact(&mut bytes)?;
+        if bytes.pop() != Some(b'\n') {
+            break;
+        }
+        if let Some(i) = bytes.iter().rposition(|&byte| byte == b'\n') {
+            bytes.drain(..=i);
+        } else if start != 0 && size < MAX_ROLLOUT_LINE_BYTES + 2 {
+            size = (size * 2).min(MAX_ROLLOUT_LINE_BYTES + 2);
+            continue;
+        }
+        if (1..=MAX_ROLLOUT_LINE_BYTES).contains(&bytes.len()) {
+            return Ok(bytes);
+        }
+        break;
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "invalid rollout tail",
+    ))
+}
+
+fn open_rollout_lock(path: &Path) -> Result<File, ClientError> {
     let lock_path = rollout_lock_path(path);
     if fs::symlink_metadata(&lock_path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         return Err(ClientError::Io(format!(
@@ -207,8 +302,6 @@ pub(crate) fn lock_rollout_file(path: &Path) -> Result<File, ClientError> {
         .open(&lock_path)
         .map_err(|error| ClientError::Io(format!("{}: {error}", lock_path.display())))?;
     set_owner_only_file(&lock_path)?;
-    lock.lock_exclusive()
-        .map_err(|error| ClientError::Io(format!("{}: {error}", lock_path.display())))?;
     Ok(lock)
 }
 

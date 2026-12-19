@@ -110,8 +110,9 @@ pub struct UserStepTool {
     pub object: Option<String>,
 }
 
+/// 工具摘要与终端记录共用的类别，不依赖界面标题或本地化文案。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ToolSummaryKind {
+pub enum ToolSummaryKind {
     Read,
     Listed,
     Searched,
@@ -121,18 +122,34 @@ enum ToolSummaryKind {
 }
 
 impl ToolSummaryKind {
-    fn from_tool_name(tool_name: &str) -> Self {
+    pub const ORDERED: [Self; 6] = [
+        Self::Read,
+        Self::Listed,
+        Self::Searched,
+        Self::Edited,
+        Self::Ran,
+        Self::Other,
+    ];
+
+    #[must_use]
+    pub fn is_exploration(self) -> bool {
+        matches!(self, Self::Read | Self::Listed | Self::Searched)
+    }
+
+    #[must_use]
+    pub fn from_tool_name(tool_name: &str) -> Self {
         match tool_name {
             "read_file" => Self::Read,
             "list_dir" => Self::Listed,
             "rg_search" | "symbol_search" | "find_references" => Self::Searched,
-            "write_file" | "edit_file" => Self::Edited,
-            "shell" => Self::Ran,
+            "write_file" | "edit_file" | "apply_patch" => Self::Edited,
+            "shell" | "shell_session" => Self::Ran,
             _ => Self::Other,
         }
     }
 
-    fn label(self) -> &'static str {
+    #[must_use]
+    pub fn label(self) -> &'static str {
         match self {
             Self::Read => "read",
             Self::Listed => "listed",
@@ -143,16 +160,15 @@ impl ToolSummaryKind {
         }
     }
 
-    fn noun(self, count: usize) -> &'static str {
+    #[must_use]
+    pub fn noun(self, count: usize) -> &'static str {
         match (self, count) {
-            (Self::Read, 1) => "file",
-            (Self::Read, _) => "files",
+            (Self::Read | Self::Edited, 1) => "file",
+            (Self::Read | Self::Edited, _) => "files",
             (Self::Listed, 1) => "directory",
             (Self::Listed, _) => "directories",
             (Self::Searched, 1) => "pattern",
             (Self::Searched, _) => "patterns",
-            (Self::Edited, 1) => "file",
-            (Self::Edited, _) => "files",
             (Self::Ran, 1) => "shell command",
             (Self::Ran, _) => "shell commands",
             (Self::Other, 1) => "other tool",
@@ -191,6 +207,10 @@ fn tool_object(tool_name: &str, facts: &serde_json::Value) -> Option<String> {
             .or_else(|| string("child_status"))
             .map(ToOwned::to_owned),
         "read_file" | "write_file" | "edit_file" => string("path").map(display_file_name),
+        "apply_patch" => match facts.get("changed_files")?.as_array()?.as_slice() {
+            [path] => path.as_str().map(display_file_name),
+            paths => Some(format!("{} files", paths.len())),
+        },
         "list_dir" => string("path").map(ToOwned::to_owned),
         "rg_search" => match (string("pattern"), string("path")) {
             (Some(pattern), Some(path)) => Some(format!("{pattern} in {path}")),
@@ -223,14 +243,7 @@ pub fn summarize_user_tool_batch(tools: &[UserStepTool]) -> String {
         };
     }
 
-    let mut counts = [
-        (ToolSummaryKind::Read, Vec::new()),
-        (ToolSummaryKind::Listed, Vec::new()),
-        (ToolSummaryKind::Searched, Vec::new()),
-        (ToolSummaryKind::Edited, Vec::new()),
-        (ToolSummaryKind::Ran, Vec::new()),
-        (ToolSummaryKind::Other, Vec::new()),
-    ];
+    let mut counts = ToolSummaryKind::ORDERED.map(|kind| (kind, Vec::new()));
     for tool in successful {
         let kind = ToolSummaryKind::from_tool_name(&tool.tool_name);
         if let Some((_, objects)) = counts.iter_mut().find(|(candidate, _)| *candidate == kind) {
@@ -306,6 +319,35 @@ mod tests {
         assert_eq!(
             summarize_user_tool_batch(&[read_readme, read_cargo, listed]),
             "read 2 files, listed crates"
+        );
+    }
+
+    #[test]
+    fn tool_batch_summary_groups_patches_and_terminal_sessions_by_tool_name() {
+        let successful = |name: &str, facts| {
+            user_step_tool_from_envelope(
+                ToolCallId::new(),
+                name.to_owned(),
+                ToolResultStatus::Ok,
+                &facts,
+            )
+        };
+        let patch = successful("apply_patch", json!({"changed_files":["src/lib.rs"]}));
+        let wait = successful(
+            "shell_session",
+            json!({"action":"wait","command":"cargo test"}),
+        );
+        assert_eq!(
+            summarize_user_tool_batch(&[patch, wait]),
+            "edited lib.rs, ran"
+        );
+        assert_eq!(
+            summarize_user_tool_batch(&[
+                successful("shell_session", json!({"action":"read"})),
+                successful("shell", json!({"command":"cargo test"})),
+                successful("apply_patch", json!({"changed_files":["a.rs","b.rs"]})),
+            ]),
+            "edited 2 files, ran 2 shell commands"
         );
     }
 

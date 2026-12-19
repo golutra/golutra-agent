@@ -18,8 +18,9 @@ base64.workspace = true
 eventsource-stream.workspace = true
 futures-util.workspace = true
 genai.workspace = true
-golutra-agent-auth = { path = "../golutra-agent-auth", version = "4.0.1" }
+golutra-agent-auth = { path = "../golutra-agent-auth", version = "4.0.2" }
 golutra-agent-core.workspace = true
+httpdate = "1"
 reqwest.workspace = true
 reqwest13.workspace = true
 rustls.workspace = true
@@ -31,4 +32,4 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-golutra-agent-tools = { path = "../golutra-agent-tools", version = "4.0.1" }
+golutra-agent-tools = { path = "../golutra-agent-tools", version = "4.0.2" }

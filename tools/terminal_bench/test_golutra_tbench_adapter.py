@@ -1,4 +1,5 @@
 import importlib.util
+from itertools import permutations, product
 import json
 import os
 import sys
@@ -271,24 +272,20 @@ class AdapterHelpersTest(unittest.TestCase):
                 )
 
     def test_runtime_budget_reserves_setup_and_finalization_time(self):
-        self.assertEqual(
-            ADAPTER._runtime_elapsed_budget_ms(
-                agent_timeout_sec=600.0,
-                setup_elapsed_sec=40.0,
-                finalization_reserve_sec=25.0,
-            ),
-            535_000,
-        )
-        self.assertEqual(
-            ADAPTER._runtime_elapsed_budget_ms(
-                agent_timeout_sec=10.0,
-                setup_elapsed_sec=8.0,
-                finalization_reserve_sec=25.0,
-            ),
-            1_000,
-        )
+        for limit, setup, reserve in product((10, 60, 600), (0, 8, 40), (0, 5, 25)):
+            actual = ADAPTER._runtime_elapsed_budget_ms(
+                agent_timeout_sec=limit,
+                setup_elapsed_sec=setup,
+                finalization_reserve_sec=reserve,
+            )
+            self.assertEqual(actual, max(1, limit - setup - reserve) * 1000)
 
     def test_agent_command_timeout_interrupts_the_runtime(self):
+        for timeout in (10.0, 30.0, 90.0):
+            with self.subTest(timeout=timeout):
+                self._check_agent_command(timeout)
+
+    def _check_agent_command(self, timeout):
         class Result:
             def __init__(self, output: bytes = b""):
                 self.exit_code = 0
@@ -367,7 +364,7 @@ class AdapterHelpersTest(unittest.TestCase):
                     provider_path=str(provider),
                     credentials_path=str(credentials),
                     collector_binary=str(root / "missing-collector"),
-                    agent_command_timeout_sec=10.0,
+                    agent_command_timeout_sec=timeout,
                     graceful_drain_timeout_sec=0.01,
                 )
             with (
@@ -388,9 +385,9 @@ class AdapterHelpersTest(unittest.TestCase):
             self.assertIsNotNone(budget_match)
             assert budget_match is not None
             self.assertGreaterEqual(int(budget_match.group(1)), 1_000)
-            self.assertLessEqual(int(budget_match.group(1)), 5_000)
-            self.assertGreater(session.command.max_timeout_sec, 14.0)
-            self.assertLessEqual(session.command.max_timeout_sec, 15.0)
+            self.assertLessEqual(int(budget_match.group(1)), (timeout - 5) * 1000)
+            self.assertGreater(session.command.max_timeout_sec, timeout + 4)
+            self.assertLessEqual(session.command.max_timeout_sec, timeout + 5)
             self.assertEqual(session.sent_keys, [(["C-c"], 0.1)])
             self.assertEqual(
                 [call[1]["container_dir"] for call in session.copy_calls],
@@ -419,7 +416,7 @@ class AdapterHelpersTest(unittest.TestCase):
             )
             self.assertEqual(observation["status"], "failed")
             self.assertEqual(observation["code"], "agent_timeout")
-            self.assertEqual(observation["facts"]["agent_timeout_sec"], 10.0)
+            self.assertEqual(observation["facts"]["agent_timeout_sec"], timeout)
             self.assertEqual(
                 observation["facts"]["timeout_class"], "agent_timeout"
             )
@@ -431,7 +428,7 @@ class AdapterHelpersTest(unittest.TestCase):
                 provider_path=str(provider),
                 credentials_path=str(credentials),
                 collector_binary=str(root / "missing-collector"),
-                agent_command_timeout_sec=10.0,
+                agent_command_timeout_sec=timeout,
                 graceful_drain_timeout_sec=0.01,
                 execution_mode="strict",
                 tool_profile="full",
@@ -465,7 +462,7 @@ class AdapterHelpersTest(unittest.TestCase):
             )
             self.assertEqual(completed_observation["status"], "completed")
             self.assertEqual(
-                completed_observation["facts"]["agent_timeout_sec"], 10.0
+                completed_observation["facts"]["agent_timeout_sec"], timeout
             )
             self.assertIn(
                 "runtime_max_elapsed_ms", completed_observation["facts"]
@@ -513,8 +510,9 @@ class AdapterHelpersTest(unittest.TestCase):
             )
 
     def test_agent_command_timeout_rejects_unbounded_values(self):
-        with self.assertRaises(ValueError):
-            ADAPTER.GolutraAgent(agent_command_timeout_sec=float("inf"))
+        for value in (float("inf"), float("-inf"), float("nan"), 0, -1):
+            with self.assertRaises(ValueError):
+                ADAPTER.GolutraAgent(agent_command_timeout_sec=value)
 
     def test_failure_mode_aliases_keep_timeout_ownership_precise(self):
         self.assertEqual(
@@ -650,33 +648,16 @@ class AdapterHelpersTest(unittest.TestCase):
                 candidate.chmod(0o755)
             source.parent.mkdir(parents=True)
             source.write_text("fn main() {}\n", encoding="utf-8")
-            os.utime(release, (100, 100))
             os.utime(source, (200, 200))
-            os.utime(debug, (300, 300))
-
-            with patch.dict(
-                ADAPTER.os.environ,
-                {"GOLUTRA_AGENT_TBENCH_COLLECTOR": ""},
-            ):
-                self.assertEqual(
-                    ADAPTER.GolutraAgent._resolve_collector_binary(
-                        None, repository_root=root
-                    ),
-                    debug.resolve(),
-                )
-                os.utime(debug, (150, 150))
-                self.assertIsNone(
-                    ADAPTER.GolutraAgent._resolve_collector_binary(
-                        None, repository_root=root
+            with patch.dict(ADAPTER.os.environ, {"GOLUTRA_AGENT_TBENCH_COLLECTOR": ""}):
+                for rel, dbg in product((100, 200, 400), (150, 200, 300)):
+                    os.utime(release, (rel, rel))
+                    os.utime(debug, (dbg, dbg))
+                    expected = release if rel >= dbg else debug
+                    self.assertEqual(
+                        ADAPTER.GolutraAgent._resolve_collector_binary(None, repository_root=root),
+                        expected.resolve() if max(rel, dbg) >= 200 else None,
                     )
-                )
-                os.utime(release, (400, 400))
-                self.assertEqual(
-                    ADAPTER.GolutraAgent._resolve_collector_binary(
-                        None, repository_root=root
-                    ),
-                    release.resolve(),
-                )
 
     def test_trace_identity_uses_manifest_path_relative_to_run_root(self):
         with TemporaryDirectory() as temporary:
@@ -1193,48 +1174,21 @@ class AdapterHelpersTest(unittest.TestCase):
             run_dir = trial_root / "sessions/golutra-agent-runtime"
             trace_path = run_dir / "observations/session/task/trace.json"
             trace_path.parent.mkdir(parents=True)
-            trace_path.write_text(
-                json.dumps(
-                    {
-                        "events": [
-                            {
-                                "event_type": "token_usage_recorded",
-                                "payload": {
-                                    "record": {"input_tokens": 10, "output_tokens": 2}
-                                },
-                            },
-                            {
-                                "event_type": "token_usage_recorded",
-                                "payload": {
-                                    "record": {"input_tokens": 20, "output_tokens": 3}
-                                },
-                            },
-                            {"event_type": "provider_request_started", "payload": {}},
-                        ]
-                    }
-                ),
-                encoding="utf-8",
-            )
-            (run_dir / "manifest.json").write_text(
-                json.dumps(
-                    {
-                        "observations": {
-                            "sessions": [
-                                {
-                                    "tasks": [
-                                        {
-                                            "trace_path": "observations/session/task/trace.json"
-                                        }
-                                    ]
-                                }
-                            ]
-                        }
-                    }
-                ),
-                encoding="utf-8",
-            )
+            task = {"trace_path": str(trace_path.relative_to(run_dir))}
+            manifest = {"observations": {"sessions": [{"tasks": [task]}]}}
+            (run_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
-            self.assertEqual(ADAPTER._trace_token_usage(trial_root), (30, 5))
+            def usage(inputs, outputs):
+                record = {"input_tokens": inputs, "output_tokens": outputs}
+                return {"event_type": "token_usage_recorded", "payload": {"record": record}}
+
+            # 事件顺序和无效的 JSON 布尔计数不应影响真实用量。
+            for invalid in (True, -1, "1", None):
+                events = [usage(10, 2), usage(20, 3), usage(invalid, invalid),
+                          {"event_type": "provider_request_started", "payload": {}}]
+                for order in permutations(events):
+                    trace_path.write_text(json.dumps({"events": order}), encoding="utf-8")
+                    self.assertEqual(ADAPTER._trace_token_usage(trial_root), (30, 5))
 
     def test_collector_retains_result_without_ingesting_an_in_progress_bundle(self):
         with TemporaryDirectory() as temporary:

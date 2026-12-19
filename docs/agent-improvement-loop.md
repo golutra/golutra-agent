@@ -4,8 +4,7 @@
 
 本文档定义 Golutra 如何从一次任务失败或低质量轨迹中产生可验证的 agent 改进。
 
-runtime code 自动修改、密封评测、不可变 release、canary 和下一版本接管任务的 P3 目标见 `self-evolving-runtime-design.md`；外部研究依据见 `research-self-evolving-agent-systems.md`。
-execution-backed regression 和可信晋升输入的 P2.5 实施记录见 `runtime-governance-completion-design.md`。
+代码候选的密封评测、灰度发布和回滚见[版本发布设计](self-evolving-runtime-design.md)。
 
 阶段边界说明：
 
@@ -175,55 +174,6 @@ PromotionDecision
 - 修改 runtime code。
 - 修改 sandbox / permission 规则。
 - 跨 project/global 作用域的 memory 或 policy。
-
-## 分阶段落地
-
-已完成的基础阶段：
-
-```text
-失败任务
--> deep PostTaskReview
--> ImprovementCandidate
--> 人工查看
-```
-
-已完成的受控状态机骨架：
-
-```text
-ImprovementCandidate
--> projection replay / durable fact gate
--> RegressionResult
--> PromotionDecision
-```
-
-P2.5 可信闭环已完成：
-
-```text
-ImprovementCandidate + candidate digest
--> baseline/candidate isolated execution
--> paired trace / verification refs
--> execution-backed RegressionResult
--> PromotionDecision
-```
-
-自动 dispatcher 的保守分支同样是完整闭环：
-
-```text
-ImprovementCandidate
--> RuntimeChange candidate
--> candidate_patch_set present ? isolated regression : blocked regression
--> PromotionDecision
--> never auto-apply runtime code
-```
-
-已完成的受治理 Evolution/Skill 阶段：
-
-```text
-GeneratedTask -> isolated RuntimeHost -> Verification
-SkillCandidate -> stage -> regression-backed human review -> install/rollback
-```
-
-本地 P3 Supervisor 已能对低/中风险 runtime candidate 做密封评测、可信构建、canary、stable pointer 切换和 rollback；组织级远端 fleet 监控、签名服务与跨主机自动 redeploy 仍不在当前范围，不能被解释为已经具备。
 
 ## 与其他系统的关系
 

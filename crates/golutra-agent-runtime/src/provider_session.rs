@@ -1,12 +1,12 @@
 //! 单次逻辑请求的可取消恢复：断网等待与有限重试分离，并共同服从任务截止时间。
 //! 流式增量仅作预览；只有完整响应才能交给 AgentLoop 执行工具。
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use golutra_agent_llm::{
     LlmProvider, ProviderError, ProviderRequest, ProviderResponse, ProviderStreamEvent,
 };
-use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, timeout_at};
 use tokio_util::sync::CancellationToken;
 
@@ -324,71 +324,59 @@ where
         let contract = provider.contract();
         let provider_id = contract.provider_id;
         let model_id = contract.model_id;
-        let (event_sender, mut event_receiver) = mpsc::unbounded_channel();
-        let mut callback = move |event| {
-            let _ = event_sender.send(event);
-        };
-        let future = provider.complete_stream(request, &mut callback);
-        tokio::pin!(future);
-        let mut idle_deadline = Box::pin(sleep(self.policy.stream_idle_timeout));
+        let idle = self.policy.stream_idle_timeout;
+        let last_activity = Mutex::new(Instant::now());
         let mut preview_seen = false;
-
-        loop {
-            tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => return Err(StreamAttemptFailure {
-                    error: ProviderError::Cancelled,
-                    preview_seen,
-                }),
-                result = &mut future => {
-                    while let Ok(event) = event_receiver.try_recv() {
-                        preview_seen |= is_preview_event(&event);
-                        on_event(ProviderSessionEvent::Streamed {
-                            provider_id: provider_id.clone(),
-                            model_id: model_id.clone(),
-                            event,
-                        });
+        let result = {
+            // 同步回调直接交付增量，避免同一轮 poll 内的突发事件堆积。
+            let mut callback = |event| {
+                if cancellation.is_cancelled() {
+                    return;
+                }
+                preview_seen |= is_preview_event(&event);
+                on_event(ProviderSessionEvent::Streamed {
+                    provider_id: provider_id.clone(),
+                    model_id: model_id.clone(),
+                    event,
+                });
+                *last_activity
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
+            };
+            let future = provider.complete_stream(request, &mut callback);
+            tokio::pin!(future);
+            let mut remaining = idle;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => break Err(ProviderError::Cancelled),
+                    result = &mut future => break result,
+                    _ = sleep(remaining) => {
+                        // 只在定时器到期时复查活动时间，不为每个增量唤醒消费者。
+                        let elapsed = last_activity.lock().unwrap_or_else(std::sync::PoisonError::into_inner).elapsed();
+                        if elapsed >= idle {
+                            break Err(ProviderError::Timeout {
+                                message: format!("provider stream idle for {} ms", idle.as_millis()),
+                            }.with_metadata(golutra_agent_llm::ProviderErrorMetadata {
+                                stream_interrupted: true,
+                                ..Default::default()
+                            }));
+                        }
+                        remaining = idle - elapsed;
                     }
-                    return result.map_err(|error| StreamAttemptFailure {
-                        error,
-                        preview_seen,
-                    });
-                }
-                event = event_receiver.recv() => {
-                    let Some(event) = event else {
-                        return Err(StreamAttemptFailure {
-                            error: ProviderError::Failed {
-                                message: "provider stream event channel closed".to_owned(),
-                            },
-                            preview_seen,
-                        });
-                    };
-                    preview_seen |= is_preview_event(&event);
-                    on_event(ProviderSessionEvent::Streamed {
-                        provider_id: provider_id.clone(),
-                        model_id: model_id.clone(),
-                        event,
-                    });
-                    idle_deadline
-                        .as_mut()
-                        .reset(Instant::now() + self.policy.stream_idle_timeout);
-                }
-                _ = &mut idle_deadline => {
-                    return Err(StreamAttemptFailure {
-                        error: ProviderError::Timeout {
-                            message: format!(
-                                "provider stream idle for {} ms",
-                                self.policy.stream_idle_timeout.as_millis()
-                            ),
-                        }.with_metadata(golutra_agent_llm::ProviderErrorMetadata {
-                            stream_interrupted: true,
-                            ..Default::default()
-                        }),
-                        preview_seen,
-                    });
                 }
             }
+        };
+        if cancellation.is_cancelled() {
+            return Err(StreamAttemptFailure {
+                error: ProviderError::Cancelled,
+                preview_seen,
+            });
         }
+        result.map_err(|error| StreamAttemptFailure {
+            error,
+            preview_seen,
+        })
     }
 
     async fn complete_buffered<E>(
@@ -727,11 +715,20 @@ mod tests {
             request: ProviderRequest,
             on_event: &mut (dyn FnMut(ProviderStreamEvent) + Send),
         ) -> Result<ProviderResponse, ProviderError> {
-            for _ in 0..self.event_count {
-                sleep(self.event_interval).await;
+            for index in 0..self.event_count {
+                if !self.event_interval.is_zero() {
+                    sleep(self.event_interval).await;
+                }
                 on_event(ProviderStreamEvent::TextDelta {
-                    text: ".".to_owned(),
+                    text: index.to_string(),
                 });
+                if (index + 1) % 1000 == 0 {
+                    on_event(ProviderStreamEvent::ToolCallDelta {
+                        index,
+                        tool_call_id: Some(index.to_string()),
+                        tool_name: Some("read_file".to_owned()),
+                    });
+                }
             }
             self.success.complete_stream(request, on_event).await
         }
@@ -940,6 +937,68 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn synchronous_burst_delivers_all_previews_in_order() {
+        let provider = ProgressingStreamProvider {
+            success: MockProvider::text_response("done"),
+            event_interval: Duration::ZERO,
+            event_count: 10_000,
+        };
+        let mut count = 0;
+        let mut tools = 0;
+        ProviderSession::new(&provider, None, ProviderSessionPolicy::default())
+            .complete(request(), &CancellationToken::new(), &mut |event| {
+                if let ProviderSessionEvent::Streamed {
+                    event: ProviderStreamEvent::ToolCallDelta { index, .. },
+                    ..
+                } = &event
+                {
+                    tools += 1;
+                    assert_eq!(*index + 1, count);
+                    assert_eq!(count, tools * 1000);
+                    return;
+                }
+                let ProviderSessionEvent::Streamed {
+                    event: ProviderStreamEvent::TextDelta { text },
+                    ..
+                } = event
+                else {
+                    panic!("unexpected event")
+                };
+                if count == provider.event_count {
+                    assert_eq!(text, "done");
+                } else {
+                    assert_eq!(text, count.to_string());
+                }
+                count += 1;
+            })
+            .await
+            .expect("burst completes");
+        assert_eq!(count, provider.event_count + 1);
+        assert_eq!(tools, 10);
+    }
+
+    #[tokio::test]
+    async fn cancellation_from_the_first_preview_stops_the_same_poll_burst() {
+        let provider = ProgressingStreamProvider {
+            success: MockProvider::text_response("done"),
+            event_interval: Duration::ZERO,
+            event_count: 100,
+        };
+        let cancellation = CancellationToken::new();
+        let mut previews = 0;
+        let failure = ProviderSession::new(&provider, None, ProviderSessionPolicy::default())
+            .complete_stream_attempt(&provider, request(), &cancellation, &mut |_| {
+                previews += 1;
+                cancellation.cancel();
+            })
+            .await
+            .expect_err("cancelled before the synchronous provider returned");
+        assert_eq!(previews, 1);
+        assert!(failure.preview_seen);
+        assert_eq!(failure.error, ProviderError::Cancelled);
     }
 
     #[tokio::test]

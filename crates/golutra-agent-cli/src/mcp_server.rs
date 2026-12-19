@@ -413,6 +413,23 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_workspace_requests_share_one_embedded_runtime() {
+        // 嵌入模式会打开全局数据库。只在子进程覆盖 home，避免并行测试共享环境。
+        const CHILD: &str = "GOLUTRA_AGENT_MCP_ISOLATED_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempdir().expect("runtime home");
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "mcp_server::tests::concurrent_workspace_requests_share_one_embedded_runtime",
+                ])
+                .env(CHILD, "1")
+                .env("GOLUTRA_AGENT_HOME", home.path())
+                .status()
+                .expect("isolated MCP test");
+            assert!(status.success());
+            assert!(home.path().join("state/runtime.sqlite").exists());
+            return;
+        }
         let workspace = tempdir().expect("workspace");
         let runtime = McpRuntime::new(&Config {
             cwd: workspace.path().to_path_buf(),

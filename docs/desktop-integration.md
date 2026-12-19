@@ -101,7 +101,7 @@ golutra-agent-vV-TARGET/
 | 历史列表 | `bin/golutra-agent` | `--cwd /absolute/project thread list` |
 | 终端界面 | `bin/golutra-agent` | `--cwd /absolute/project`；必须连接 PTY/ConPTY |
 
-Windows 路径增加 `.exe`。原生 `golutra-agent` 无参数或带交互参数（例如 `--cwd`、`--yolo`、`--resume THREAD_ID`）启动同目录 `golutra-agent-tui`；npm 仅转发同一原生入口。`golutra-agent resume THREAD_ID` 也进入交互恢复。必须成套安装 CLI/TUI，不搜索 PATH，不回退旧名称。`exec` 新建 thread，`exec resume` 继续指定 thread。`exec --json` 的 stdout 是 JSONL，进度/错误在 stderr；持续排空两条管道，保留退出状态。权限请求需用户处理，不要为了自动化默认加 `--yolo`。
+Windows 路径增加 `.exe`。原生 `golutra-agent` 无参数或带交互参数（例如 `--cwd`、`--yolo`、`--resume THREAD_ID`）启动同目录 `golutra-agent-tui`；npm 仅转发同一原生入口。`golutra-agent resume THREAD_ID` 也进入交互恢复。必须成套安装 CLI/TUI，不搜索 PATH，不回退旧名称。`exec` 新建 thread，`exec resume` 继续指定 thread。`exec --json` 的 stdout 是 JSONL，进度/错误在 stderr；持续排空两条管道，保留退出状态。默认模式下由用户处理权限请求。显式传入 `--yolo` 或 `--YOLO` 时，当前工具集中的操作直接执行，不产生工具审批请求。集成方应保留用户选择。
 
 已有 app-server/driver 协议可供需要长连接的桌面 UI 另行接入，见 [运行入口](runtime-entrypoints.md)。本合同不需要常驻服务，不自动启动 `golutra-agent-launcher`/supervisor 的高级源码演进功能。
 
@@ -127,7 +127,7 @@ Windows 路径增加 `.exe`。原生 `golutra-agent` 无参数或带交互参数
 | 非敏感运行设置 | 全局 `runtime.json`、项目 `.golutra-agent/runtime.json` | global → project → session 覆盖；桌面全局编辑用 revision 补丁，冲突拒绝 |
 | 登录凭据 | `credentials.json` | owner-only 文件、跨进程锁、原子替换、未知版本拒绝 |
 | OAuth 刷新 | 同 home 的凭据/refresh 锁 | 同凭据跨进程串行刷新，重读 revision；不是只锁最终写入 |
-| Thread、事件、任务 | `state/runtime.sqlite` | WAL、busy timeout、当前 schema 7 事务初始化、精确 checksum/version 校验；`runtime.sqlite.usage.lock` 覆盖 store 使用期 |
+| Thread、事件、任务 | `state/runtime.sqlite` | WAL、busy timeout、当前 schema 事务初始化、精确 checksum/version 校验；`runtime.sqlite.usage.lock` 覆盖 store 使用期 |
 | 产物 | `state/artifacts/` | 与数据库 identity 绑定，不应单独搬走或跨库复用 |
 | 工作区记忆/评估/演进/索引 | `state/workspaces/<hash>/` | 各自文件锁，必须保留整套数据与锁文件 |
 | 正在执行的会话 | `state/session-locks/` | OS 独占锁；不能由另一实例强行接管 |
@@ -136,13 +136,11 @@ Windows 路径增加 `.exe`。原生 `golutra-agent` 无参数或带交互参数
 
 **共享支持边界：**桌面和 npm 都使用最新版的同次构建，可共用当前格式配置、凭据和历史并执行不同 thread。不要由两端同时恢复同一个运行中 thread，也不要删除锁文件。使用可靠本地磁盘，不使用不具备可靠锁语义的网络盘/云同步目录。
 
-**不兼容旧格式。**新库在独占使用锁下直接创建 schema 7；已有库必须是当前唯一基线和精确 checksum。旧 schema 1–6、无账本旧库、未知格式均返回 `data_unsupported`，不自动迁移、修复或清空。Provider v1 也直接拒绝，当前 v2 正常共用。
-
-旧测试目录不能靠升级程序继续使用。关闭旧实例后显式选择新的空 `GOLUTRA_AGENT_HOME` 并重新登录，两份最新版均指向这个目录。程序不删除旧目录，也不自动同步两套凭据或历史。旧程序不认识当前使用锁，不能让它继续接触新目录。详细接口与验收见[共享数据合同](shared-data-compatibility.md)。
+升级前关闭共享同一目录的旧实例。数据库版本和校验值必须满足[共享数据兼容合同](shared-data-compatibility.md)，受支持的旧库在独占锁下升级。遇到 `data_unsupported` 时保留原目录，按合同排查版本和校验值。不要让旧版程序打开升级后的数据库。
 
 ## 更新、卸载与职责
 
-- 内置程序随 Golutra 桌面升级；npm 安装继续由 npm 管理。原生 CLI/TUI 没有全局 npm 自更新入口，本次也不增加一个。桌面不调用 `npm install -g`，不写 npm prefix，不改变全局 PATH，不覆盖显式外部程序。
+- 内置程序随 Golutra 桌面升级；npm 安装继续由 npm 管理。原生 CLI/TUI 没有全局 npm 自更新入口。桌面不调用 `npm install -g`，不写 npm prefix，不改变全局 PATH，不覆盖显式外部程序。
 - 桌面卸载只删除自己的资源/安装目录；npm 卸载只删除 npm 安装。两者均不删除共享 GOLUTRA_AGENT_HOME、工作区 `.golutra-agent` 或历史。“清除数据”应作为独立、明确的用户操作。
 - 本仓库提供 payload、摘要、启动合同、离线 native smoke；桌面项目负责资源定位、外部路径设置、进程/PTY 管理、签名、installer/updater/uninstaller。Agent 不新增桌面路径选项或常驻服务。
 
@@ -163,4 +161,4 @@ python3 scripts/desktop_release.py --dist release-assets --repository golutra/go
 
 Windows 已发布的 0.2.0 存在 SQLite URL 解析缺陷，空目录也无法启动。该平台的旧版基线明确记录为 `legacy_startup_unavailable`，不能宣称新旧程序双向格式验收通过。当前程序仍须完成全部原生运行与共享数据验收，并验证合成 schema 5 账本被拒绝且数据不变；旧程序失败启动也不能改写新版数据。Unix 继续使用真实 0.2.0 二进制进行双向拒绝测试。
 
-本机执行结果、实际开发产物摘要及平台未验证项见 [桌面交付验收记录](desktop-acceptance.md)。开发构建和本地清单不应作为已发布正式版本交付用户。
+开发构建和本地清单不应作为已发布正式版本交付用户。

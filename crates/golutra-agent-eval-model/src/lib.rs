@@ -997,7 +997,7 @@ pub struct TaskEvaluationInput {
     pub trajectory_summary: TrajectorySummary,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskEvaluationBundle {
     pub case: EvaluationCase,
     pub run: EvaluationRun,

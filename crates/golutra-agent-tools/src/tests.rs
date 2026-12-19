@@ -336,6 +336,7 @@ async fn registry_contains_p0_tools() {
             "shell_session",
             "subagent",
             "runtime_status",
+            "open_browser",
         ]
     );
     assert!(registry.contract("list_dir").is_some());
@@ -351,45 +352,41 @@ async fn registry_contains_p0_tools() {
 }
 
 #[test]
+fn tool_schema_validator_is_isolated_for_same_name_in_diverging_clones() {
+    let name = "mcp__fixture__echo";
+    for first in [0, 1] {
+        let registry = ToolRegistry::p0_default();
+        let mut branches = [registry.clone(), registry];
+        let cases = [("string", json!("abc")), ("integer", json!(42))];
+        for (branch, (kind, _)) in branches.iter_mut().zip(&cases) {
+            let mut tool = contract(name, SideEffectType::None);
+            tool.input_schema = json!({
+                "type":"object", "properties":{"value":{"type":kind}}, "required":["value"]
+            });
+            branch.register_external([tool], HashMap::new()).unwrap();
+        }
+        for index in [first, 1 - first, first] {
+            let branch = &branches[index];
+            for (case, (_, value)) in cases.iter().enumerate() {
+                let result = branch.validate_tool_arguments(&request(name, json!({"value":value})));
+                assert_eq!(result.is_ok(), index == case, "branch {index}, case {case}");
+            }
+        }
+    }
+}
+
+#[test]
 fn tool_schema_validator_is_reused_within_a_registry_clone() {
     let registry = ToolRegistry::p0_default();
-    let contract = registry
-        .contract("read_file")
-        .expect("built-in contract")
-        .clone();
-
-    assert_eq!(
-        registry
-            .compiled_validators
-            .read()
-            .expect("validator cache lock")
-            .len(),
-        0
-    );
-    registry
-        .validate_tool_arguments(&contract, &json!({"path": "README.md"}))
-        .expect("valid arguments");
-    assert_eq!(
-        registry
-            .compiled_validators
-            .read()
-            .expect("validator cache lock")
-            .len(),
-        1
-    );
-
+    let call = request("read_file", json!({"path": "README.md"}));
     let cloned = registry.clone();
-    cloned
-        .validate_tool_arguments(&contract, &json!({"path": "README.md"}))
-        .expect("valid arguments on clone");
-    assert_eq!(
-        registry
-            .compiled_validators
-            .read()
-            .expect("validator cache lock")
-            .len(),
-        1
-    );
+    assert!(registry.tools["read_file"].validator.get().is_none());
+    registry.validate_tool_arguments(&call).unwrap();
+    cloned.validate_tool_arguments(&call).unwrap();
+    assert!(std::ptr::eq(
+        registry.tools["read_file"].validator.get().unwrap(),
+        cloned.tools["read_file"].validator.get().unwrap(),
+    ));
 }
 
 #[tokio::test]
@@ -429,12 +426,10 @@ async fn delegated_task_is_registered_only_with_a_backend_and_tracks_workspace_c
     for effort in ["max", "ultra"] {
         executor
             .registry()
-            .validate_tool_arguments(
-                contract,
-                &json!({
-                    "task":"inspect fixture", "reasoning_effort":effort
-                }),
-            )
+            .validate_tool_arguments(&self::request(
+                &contract.tool_name,
+                json!({"task":"inspect fixture", "reasoning_effort":effort}),
+            ))
             .expect("extended effort is accepted by the delegation schema");
     }
     let policy = executor.evaluate(&request).expect("delegation policy");
@@ -6704,4 +6699,87 @@ async fn caller_declared_verifier_rejects_cwd_outside_workspace() {
         .expect_err("outside cwd rejected");
 
     assert!(error.to_string().contains("inside the workspace"));
+}
+
+#[tokio::test]
+async fn guarded_open_browser_requires_approval_and_rejects_non_agent_commands() {
+    let workspace = tempdir().unwrap();
+    let runtime = executor(workspace.path());
+    let call = request(
+        "open_browser",
+        json!({"method":"activity","params":{"method":"capabilities"}}),
+    );
+    let policy = runtime.evaluate(&call).unwrap();
+    assert_eq!(policy.decision, PolicyDecision::Ask);
+    let report = runtime
+        .execute(call, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(report.envelope.status, ToolResultStatus::Blocked);
+
+    for arguments in [
+        json!({"method":"admin.pair"}),
+        json!({"method":"adoptCurrentTab"}),
+        json!({"method":"workspace","params":{"method":"adoptCurrentTab"}}),
+        json!({"method":"files","params":{"method":"getOperation"}}),
+        json!({"method":"files","params":{"method":"prepareUpload","params":[]}}),
+        json!({"method":"page","params":{"method":"captureVisual","describe":"true"}}),
+        json!({"method":"activity","params":{"method":"capabilities","executable":"other"}}),
+        json!({"method":"schema","params":{"method":"admin"}}),
+        json!({"method":"--help"}),
+        json!({"method":"open","params":[]}),
+        json!({"method":"skill","executable":"/tmp/other"}),
+    ] {
+        assert!(
+            runtime
+                .evaluate(&request("open_browser", arguments))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn open_browser_yolo_skips_approval_for_every_advertised_method() {
+    let workspace = tempdir().unwrap();
+    let guarded = executor(workspace.path());
+    let yolo = executor(workspace.path()).with_unrestricted_access(true);
+    // 从公开契约取方法，新增浏览器能力时也必须遵守同一审批规则。
+    let schema = open_browser::schema();
+    let methods = schema["properties"]["method"]["enum"].as_array().unwrap();
+    assert!(!methods.is_empty());
+    for method in methods {
+        let params = match method.as_str().unwrap() {
+            "workspace" => json!({"method":"getWorkspace"}),
+            "page" => json!({"method":"captureVisual"}),
+            "files" => json!({"method":"listUploads"}),
+            "activity" => json!({"method":"capabilities"}),
+            _ => json!({}),
+        };
+        let call = request("open_browser", json!({"method":method,"params":params}));
+        assert_eq!(
+            guarded.evaluate(&call).unwrap().decision,
+            PolicyDecision::Ask,
+            "{method}"
+        );
+        let allowed = yolo.evaluate(&call).unwrap();
+        assert_eq!(allowed.decision, PolicyDecision::Allow, "{method}");
+        assert!(allowed.block_disposition.is_none());
+    }
+}
+
+#[test]
+fn open_browser_upload_approval_keeps_origin_without_file_contents() {
+    let workspace = tempdir().unwrap();
+    let runtime = executor(workspace.path());
+    let call = request(
+        "open_browser",
+        json!({"method":"files","params":{"method":"prepareUpload","params":{
+            "origin":"https://example.test","name":"example.txt","data":"QUJD".repeat(500)
+        }}}),
+    );
+    let policy = runtime.evaluate(&call).unwrap();
+    assert_eq!(policy.decision, PolicyDecision::Ask);
+    assert!(policy.resource.contains("example.test"));
+    assert!(policy.resource.contains("example.txt"));
+    assert!(!policy.resource.contains("QUJD"));
 }

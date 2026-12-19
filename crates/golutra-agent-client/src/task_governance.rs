@@ -456,30 +456,15 @@ impl RuntimeHost {
             }),
         );
         let _writer = self.execution.event_writer.lock().await;
-        let causal_before = self.execution.causal_ledger.lock().await.clone();
-        let event = match self.prepare_canonical_event(event).await {
-            Ok(event) => event,
-            Err(error) => {
-                *self.execution.causal_ledger.lock().await = causal_before;
-                return Err(error);
-            }
-        };
-        let event = match self
+        let event = self.prepare_canonical_event(event).await?;
+        let Some(event) = self
             .storage
             .repositories
             .jobs
             .enqueue_with_event(&job, event)
-            .await
-        {
-            Ok(Some(event)) => event,
-            Ok(None) => {
-                *self.execution.causal_ledger.lock().await = causal_before;
-                return Ok(false);
-            }
-            Err(error) => {
-                *self.execution.causal_ledger.lock().await = causal_before;
-                return Err(error.into());
-            }
+            .await?
+        else {
+            return Ok(false);
         };
         self.execution
             .next_sequence_no
@@ -497,6 +482,7 @@ impl RuntimeHost {
     /// terminal event commit and job enqueue. The store query is workspace
     /// scoped and the enqueue transaction is idempotent across processes.
     pub(super) async fn recover_unscheduled_post_task_jobs(&self) -> Result<usize, ClientError> {
+        self.recover_evaluation_projections().await?;
         let workspace_root = self.workspace_root_string();
         let terminal_events = self
             .storage
@@ -753,7 +739,20 @@ impl RuntimeHost {
                     ..
                 }))
             );
-            if job_terminal
+            let projecting = if let Ok(Some(job)) = &job
+                && job.status == PostTaskJobStatus::Succeeded
+                && job.last_error.is_none()
+            {
+                self.storage
+                    .repositories
+                    .jobs
+                    .has_pending_projection(job)
+                    .await
+                    .unwrap_or(true)
+            } else {
+                false
+            };
+            if (job_terminal && !projecting)
                 || (execution_terminal
                     && (scheduling_failed || (!governance_pending && !scheduling_queued)))
                 || Instant::now() >= deadline
@@ -762,6 +761,8 @@ impl RuntimeHost {
             }
             tokio::select! {
                 _ = &mut notification => {}
+                // 另一个进程确认文件投影时，本地不会收到事件通知。
+                _ = tokio::time::sleep(Duration::from_millis(100)), if projecting => {}
                 _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => return,
             }
         }
@@ -789,16 +790,29 @@ impl RuntimeHost {
                 return Ok(false);
             }
         };
-        let result = recorded.result;
-        let review = recorded.review;
-        let deep_review = review.mode == ReviewMode::Deep;
-        let improvement_candidate = recorded.improvement_candidate;
-        let improvement_candidate_id = improvement_candidate
-            .as_ref()
-            .map(|candidate| candidate.id.clone());
-        let automation_candidates = recorded.automation_candidates;
-        self.record_event(agent_event(
-            self.next_sequence_no(),
+        for event in Self::evaluation_events(
+            task,
+            &recorded.review,
+            &recorded.result,
+            recorded.improvement_candidate.as_ref(),
+            &recorded.automation_candidates,
+        ) {
+            self.record_event(event).await?;
+        }
+        self.finish_evaluation_products(task, &recorded).await?;
+        Ok(true)
+    }
+
+    pub(super) fn evaluation_events(
+        task: &HostedAgentTask,
+        review: &golutra_agent_eval::PostTaskReview,
+        result: &golutra_agent_eval::EvaluationResult,
+        improvement_candidate: Option<&golutra_agent_eval::ImprovementCandidate>,
+        automation_candidates: &[golutra_agent_eval::AutomationCandidate],
+    ) -> Vec<RuntimeEvent> {
+        let mut events = Vec::with_capacity(5);
+        events.push(agent_event(
+            0,
             task,
             RuntimeEventType::PostTaskReviewed,
             RuntimeEventSource::Evaluator,
@@ -806,10 +820,9 @@ impl RuntimeHost {
                 "summary": format!("{:?} post-task review outcome: {}", review.mode, review.outcome),
                 "record": review,
             }),
-        ))
-        .await?;
-        self.record_event(agent_event(
-            self.next_sequence_no(),
+        ));
+        events.push(agent_event(
+            0,
             task,
             RuntimeEventType::EvaluationCompleted,
             RuntimeEventSource::Evaluator,
@@ -817,11 +830,10 @@ impl RuntimeHost {
                 "summary": format!("task evaluation verdict: {:?}", result.verdict),
                 "record": result,
             }),
-        ))
-        .await?;
+        ));
         if let Some(candidate) = improvement_candidate {
-            self.record_event(agent_event(
-                self.next_sequence_no(),
+            events.push(agent_event(
+                0,
                 task,
                 RuntimeEventType::ImprovementCandidateCreated,
                 RuntimeEventSource::Evaluator,
@@ -829,12 +841,11 @@ impl RuntimeHost {
                     "summary": format!("improvement candidate {} proposed", candidate.id),
                     "record": candidate,
                 }),
-            ))
-            .await?;
+            ));
         }
         if !automation_candidates.is_empty() {
-            self.record_event(agent_event(
-                self.next_sequence_no(),
+            events.push(agent_event(
+                0,
                 task,
                 RuntimeEventType::AutomationCandidateCreated,
                 RuntimeEventSource::Evaluator,
@@ -842,22 +853,29 @@ impl RuntimeHost {
                     "summary": format!("{} governed automation candidates proposed", automation_candidates.len()),
                     "records": automation_candidates,
                 }),
-            ))
-            .await?;
+            ));
         }
-        if deep_review {
+        events
+    }
+
+    pub(super) async fn finish_evaluation_products(
+        &self,
+        task: &HostedAgentTask,
+        recorded: &governance::RecordedTaskEvaluation,
+    ) -> Result<(), ClientError> {
+        if recorded.review.mode == ReviewMode::Deep {
             self.record_observation_products(task).await?;
-            if let Some(candidate_id) = improvement_candidate_id {
+            if let Some(candidate) = &recorded.improvement_candidate {
                 Box::pin(
                     self.automatically_process_improvement_candidate(
                         task.session_id,
-                        &candidate_id,
+                        &candidate.id,
                     ),
                 )
                 .await?;
             }
         }
-        Ok(true)
+        Ok(())
     }
 
     async fn record_observation_products(&self, task: &HostedAgentTask) -> Result<(), ClientError> {

@@ -9,6 +9,7 @@ use golutra_agent_llm::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     io::Write,
     ops::Range,
@@ -363,30 +364,32 @@ impl ContextCompactionRecord {
                 .all(|source| source.visibility.is_model_visible())
     }
 
-    /// 用 provider 生成的语义摘要替换紧急退路，同时保留来源身份与压缩预算。
-    pub fn apply_model_summary(&mut self, summary: &str) -> bool {
-        let Some(previous) = parse_compaction_summary_envelope(&self.summary) else {
+    /// 只允许同一历史区间的已验收摘要替换当前备用摘要。
+    pub fn install_model_summary(&mut self, summary: AcceptedCompactionSummary) -> bool {
+        let Some(baseline) = parse_compaction_summary_envelope(&self.summary) else {
             return false;
         };
-        let Some(rendered) = complete_compaction_summary_envelope(
-            summary,
-            previous.source_range,
-            previous.token_counts.source,
-            previous.checksum,
-            self.summary_token_budget,
-        ) else {
+        if summary.envelope.source_range != baseline.source_range
+            || summary.envelope.token_counts.source != baseline.token_counts.source
+            || summary.envelope.checksum != baseline.checksum
+            || estimate_tokens(&summary.rendered) > self.summary_token_budget
+        {
+            return false;
+        }
+        let rendered = summary.rendered;
+        let Some(summary_source) = self.replacement_sources.get(self.protected_prefix_len) else {
             return false;
         };
+        if summary_source.origin != "compaction_summary"
+            || !summary_source.visibility.is_model_visible()
+            || !self.supports_model_summary()
+        {
+            return false;
+        }
         let Some(summary_message) = self.replacement_messages.get_mut(self.protected_prefix_len)
         else {
             return false;
         };
-        let Some(summary_source) = self.replacement_sources.get(self.protected_prefix_len) else {
-            return false;
-        };
-        if summary_source.origin != "compaction_summary" {
-            return false;
-        }
         summary_message.content = format!("{COMPACTION_SUMMARY_PREFIX}{rendered}");
         self.summary = rendered;
         self.strategy = "model_summary_tail".to_owned();
@@ -482,16 +485,7 @@ impl ContextWindowManager {
         if self.budget_limit == 0 {
             return None;
         }
-        let fallback_estimates;
-        let message_estimates = if message_estimates.len() == messages.len() {
-            message_estimates
-        } else {
-            fallback_estimates = messages
-                .iter()
-                .map(estimate_message_token)
-                .collect::<Vec<_>>();
-            &fallback_estimates
-        };
+
         let original_estimated_tokens = context_tokens_with_observed_prefix(
             messages,
             message_estimates,
@@ -565,16 +559,7 @@ impl ContextWindowManager {
         planned_tool_tokens: u64,
         observed_prefix: Option<ObservedContextPrefix>,
     ) -> Result<Option<ContextCompactionRecord>, ContextError> {
-        let fallback_estimates;
-        let message_estimates = if message_estimates.len() == messages.len() {
-            message_estimates
-        } else {
-            fallback_estimates = messages
-                .iter()
-                .map(estimate_message_token)
-                .collect::<Vec<_>>();
-            &fallback_estimates
-        };
+        let message_estimates = &*reuse_or_map(messages, message_estimates, estimate_message_token);
         let original_estimated_tokens = context_tokens_with_observed_prefix(
             messages,
             message_estimates,
@@ -1482,42 +1467,25 @@ pub fn context_snapshot_from_request(
     plan: &ContextBuildPlan,
     request: &ProviderRequest,
 ) -> ContextSnapshot {
-    let message_estimates = if plan.message_estimates.len() == request.messages.len()
+    // 回放可能替换等长消息；只有原始消息可以复用估算与摘要。
+    let (message_estimates, digests) = if plan.message_estimates.len() == request.messages.len()
+        && plan.message_digests.len() == request.messages.len()
         && plan.messages == request.messages
     {
-        plan.message_estimates.as_slice()
+        (
+            plan.message_estimates.as_slice(),
+            plan.message_digests.as_slice(),
+        )
     } else {
-        // A request may intentionally replace the plan's messages during
-        // replay; calculate a fresh snapshot only for that divergent list.
-        return context_snapshot_from_request_with_estimates_and_tool_digests_and_message_digests(
-            session_id,
-            plan,
-            request,
-            &request
-                .messages
-                .iter()
-                .map(estimate_message_token)
-                .collect::<Vec<_>>(),
-            &request
-                .tools
-                .iter()
-                .map(provider_tool_wire_digest)
-                .collect::<Vec<_>>(),
-            &[],
-        );
+        (&[][..], &[][..])
     };
-    let tool_schema_digests = request
-        .tools
-        .iter()
-        .map(provider_tool_wire_digest)
-        .collect::<Vec<_>>();
     context_snapshot_from_request_with_estimates_and_tool_digests_and_message_digests(
         session_id,
         plan,
         request,
         message_estimates,
-        &tool_schema_digests,
-        &plan.message_digests,
+        &[],
+        digests,
     )
 }
 
@@ -1531,17 +1499,12 @@ pub fn context_snapshot_from_request_with_estimates(
     request: &ProviderRequest,
     message_estimates: &[u64],
 ) -> ContextSnapshot {
-    let tool_schema_digests = request
-        .tools
-        .iter()
-        .map(provider_tool_wire_digest)
-        .collect::<Vec<_>>();
     context_snapshot_from_request_with_estimates_and_tool_digests_and_message_digests(
         session_id,
         plan,
         request,
         message_estimates,
-        &tool_schema_digests,
+        &[],
         matching_message_digests(plan, request),
     )
 }
@@ -1575,26 +1538,9 @@ fn context_snapshot_from_request_with_estimates_and_tool_digests_and_message_dig
     tool_schema_digests: &[String],
     message_digests: &[String],
 ) -> ContextSnapshot {
-    let fallback_estimates;
-    let message_estimates = if message_estimates.len() == request.messages.len() {
-        message_estimates
-    } else {
-        fallback_estimates = request
-            .messages
-            .iter()
-            .map(estimate_message_token)
-            .collect::<Vec<_>>();
-        &fallback_estimates
-    };
-    let normalized_sources;
-    let message_sources: &[ContextMessageSource] = if plan.message_sources.len()
-        == request.messages.len()
-    {
-        &plan.message_sources
-    } else {
-        normalized_sources = normalized_message_sources(&request.messages, &plan.message_sources);
-        &normalized_sources
-    };
+    let message_estimates =
+        &*reuse_or_map(&request.messages, message_estimates, estimate_message_token);
+    let message_sources = &*request_sources(plan, request);
     let message_manifest = request
         .messages
         .iter()
@@ -1619,18 +1565,12 @@ fn context_snapshot_from_request_with_estimates_and_tool_digests_and_message_dig
             origin: source.origin.clone(),
         })
         .collect::<Vec<_>>();
-    let fallback_tool_schema_digests;
-    let tool_schema_digests = if tool_schema_digests.len() == request.tools.len() {
-        tool_schema_digests
-    } else {
-        fallback_tool_schema_digests = request
-            .tools
-            .iter()
-            .map(provider_tool_wire_digest)
-            .collect::<Vec<_>>();
-        &fallback_tool_schema_digests
-    };
-    let canonical_request_digest = canonical_provider_request_digest(request, tool_schema_digests);
+    let tool_schema_digests = reuse_or_map(
+        &request.tools,
+        tool_schema_digests,
+        provider_tool_wire_digest,
+    );
+    let canonical_request_digest = canonical_provider_request_digest(request, &tool_schema_digests);
     ContextSnapshot {
         snapshot_id: ContextSnapshotId::new(),
         session_id,
@@ -1643,12 +1583,12 @@ fn context_snapshot_from_request_with_estimates_and_tool_digests_and_message_dig
             plan,
             request,
             message_sources,
-            tool_schema_digests,
+            &tool_schema_digests,
             message_estimates,
             message_digests,
         ),
         message_manifest,
-        tool_schema_digests: tool_schema_digests.to_vec(),
+        tool_schema_digests: tool_schema_digests.into_owned(),
         generation_config_digest: None,
         budget_snapshot: plan.budget_snapshot.clone(),
         canonical_request_digest,
@@ -1662,6 +1602,33 @@ fn context_snapshot_from_request_with_estimates_and_tool_digests_and_message_dig
         restricted_request_artifact_ref: None,
         estimate_source: "character_div_4".to_owned(),
         created_at: chrono::Utc::now(),
+    }
+}
+
+// 调用方保证缓存对应同一批输入。缺项或多项时重算整批，避免按错位下标归因。
+fn reuse_or_map<'a, T, U: Clone>(
+    items: &[T],
+    cached: &'a [U],
+    project: impl Fn(&T) -> U,
+) -> Cow<'a, [U]> {
+    if cached.len() == items.len() {
+        Cow::Borrowed(cached)
+    } else {
+        Cow::Owned(items.iter().map(project).collect())
+    }
+}
+
+fn request_sources<'a>(
+    plan: &'a ContextBuildPlan,
+    request: &ProviderRequest,
+) -> Cow<'a, [ContextMessageSource]> {
+    if plan.message_sources.len() == request.messages.len() {
+        Cow::Borrowed(&plan.message_sources)
+    } else {
+        Cow::Owned(normalized_message_sources(
+            &request.messages,
+            &plan.message_sources,
+        ))
     }
 }
 
@@ -1927,20 +1894,7 @@ pub fn token_usage_record(
     usage: &ProviderUsage,
     cost_model: &str,
 ) -> TokenUsageRecord {
-    let fallback_estimates;
-    let message_estimates = if plan.message_estimates.len() == request.messages.len()
-        && plan.messages == request.messages
-    {
-        plan.message_estimates.as_slice()
-    } else {
-        fallback_estimates = request
-            .messages
-            .iter()
-            .map(estimate_message_token)
-            .collect::<Vec<_>>();
-        &fallback_estimates
-    };
-    token_usage_record_with_cache_identity_and_estimates(
+    token_usage_record_with_cache_identity(
         plan,
         request,
         response_event_id,
@@ -1948,7 +1902,6 @@ pub fn token_usage_record(
         usage,
         cost_model,
         request.cache_identity(),
-        message_estimates,
     )
 }
 
@@ -1964,18 +1917,11 @@ pub fn token_usage_record_with_cache_identity(
     cost_model: &str,
     cache_identity: Option<CacheIdentity>,
 ) -> TokenUsageRecord {
-    let fallback_estimates;
-    let message_estimates = if plan.message_estimates.len() == request.messages.len()
-        && plan.messages == request.messages
-    {
+    // 空切片由统一归因入口按实际请求重算，避免重复维护回退逻辑。
+    let message_estimates = if plan.messages == request.messages {
         plan.message_estimates.as_slice()
     } else {
-        fallback_estimates = request
-            .messages
-            .iter()
-            .map(estimate_message_token)
-            .collect::<Vec<_>>();
-        &fallback_estimates
+        &[]
     };
     token_usage_record_with_cache_identity_and_estimates(
         plan,
@@ -2004,11 +1950,6 @@ pub fn token_usage_record_with_cache_identity_and_estimates(
     cache_identity: Option<CacheIdentity>,
     message_estimates: &[u64],
 ) -> TokenUsageRecord {
-    let tool_schema_digests = request
-        .tools
-        .iter()
-        .map(provider_tool_wire_digest)
-        .collect::<Vec<_>>();
     token_usage_record_with_cache_identity_and_estimates_and_tool_digests(
         plan,
         request,
@@ -2018,7 +1959,7 @@ pub fn token_usage_record_with_cache_identity_and_estimates(
         cost_model,
         cache_identity,
         message_estimates,
-        &tool_schema_digests,
+        &[],
     )
 }
 
@@ -2039,17 +1980,8 @@ pub fn token_usage_record_with_cache_identity_and_estimates_and_tool_digests(
     message_estimates: &[u64],
     tool_schema_digests: &[String],
 ) -> TokenUsageRecord {
-    let fallback_estimates;
-    let message_estimates = if message_estimates.len() == request.messages.len() {
-        message_estimates
-    } else {
-        fallback_estimates = request
-            .messages
-            .iter()
-            .map(estimate_message_token)
-            .collect::<Vec<_>>();
-        &fallback_estimates
-    };
+    let message_estimates =
+        &*reuse_or_map(&request.messages, message_estimates, estimate_message_token);
     let mut system_prompt_tokens = 0_u64;
     let mut user_message_tokens = 0_u64;
     let mut assistant_recent_tokens = 0_u64;
@@ -2067,31 +1999,17 @@ pub fn token_usage_record_with_cache_identity_and_estimates_and_tool_digests(
             ProviderRole::Tool => tool_result_tokens = tool_result_tokens.saturating_add(tokens),
         }
     }
-    let normalized_sources;
-    let message_sources: &[ContextMessageSource] = if plan.message_sources.len()
-        == request.messages.len()
-    {
-        &plan.message_sources
-    } else {
-        normalized_sources = normalized_message_sources(&request.messages, &plan.message_sources);
-        &normalized_sources
-    };
-    let fallback_tool_schema_digests;
-    let tool_schema_digests = if tool_schema_digests.len() == request.tools.len() {
-        tool_schema_digests
-    } else {
-        fallback_tool_schema_digests = request
-            .tools
-            .iter()
-            .map(provider_tool_wire_digest)
-            .collect::<Vec<_>>();
-        &fallback_tool_schema_digests
-    };
+    let message_sources = &*request_sources(plan, request);
+    let tool_schema_digests = reuse_or_map(
+        &request.tools,
+        tool_schema_digests,
+        provider_tool_wire_digest,
+    );
     let contributor_manifest = attributed_contributor_manifest_with_estimates(
         plan,
         request,
         message_sources,
-        tool_schema_digests,
+        &tool_schema_digests,
         message_estimates,
         if plan.messages == request.messages {
             &plan.message_digests
@@ -2253,16 +2171,7 @@ pub fn context_tokens_with_observed_prefix(
     planned_tool_tokens: u64,
     observed_prefix: Option<ObservedContextPrefix>,
 ) -> u64 {
-    let fallback_estimates;
-    let estimates = if message_estimates.len() == messages.len() {
-        message_estimates
-    } else {
-        fallback_estimates = messages
-            .iter()
-            .map(estimate_message_token)
-            .collect::<Vec<_>>();
-        &fallback_estimates
-    };
+    let estimates = &*reuse_or_map(messages, message_estimates, estimate_message_token);
     context_tokens_with_observed_prefix_and_total(
         messages,
         estimates,
@@ -2284,16 +2193,7 @@ pub fn context_tokens_with_observed_prefix_and_total(
     planned_tool_tokens: u64,
     observed_prefix: Option<ObservedContextPrefix>,
 ) -> u64 {
-    let fallback_estimates;
-    let estimates = if message_estimates.len() == messages.len() {
-        message_estimates
-    } else {
-        fallback_estimates = messages
-            .iter()
-            .map(estimate_message_token)
-            .collect::<Vec<_>>();
-        &fallback_estimates
-    };
+    let estimates = &*reuse_or_map(messages, message_estimates, estimate_message_token);
     if let Some(observed) =
         observed_prefix.filter(|observed| observed.message_count <= messages.len())
     {
@@ -2400,7 +2300,7 @@ fn compact_message_group(messages: &[ProviderMessage], budget: u64) -> Vec<Provi
                     .map(|call| estimate_tokens(&call.arguments.to_string()))
                     .sum(),
             );
-            compacted.content = truncate_to_tokens(&message.content, content_budget);
+            compacted.content = compact_text(&message.content, content_budget);
             for call in &mut compacted.tool_calls {
                 if estimate_tokens(&call.arguments.to_string()) > per_message {
                     call.arguments = serde_json::json!({"compacted": true});
@@ -2518,17 +2418,15 @@ pub fn deterministic_compaction_fallback(
     let mut used = 0_u64;
     let mut recent_reversed = Vec::new();
     for line in lines.iter().rev() {
-        let fact = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        // 一条事实占满预算时还需分隔符，一定进入截断分支，不必扫描后缀。
+        let fact = compact_text(line, recent_budget);
         if fact.is_empty() || recent_reversed.last() == Some(&fact) {
             continue;
         }
         let fact_tokens = estimate_tokens(&fact).saturating_add(1);
         if used.saturating_add(fact_tokens) > recent_budget {
             if recent_reversed.is_empty() {
-                let fitted = compact_text(&fact, recent_budget);
-                if !fitted.is_empty() {
-                    recent_reversed.push(fitted);
-                }
+                recent_reversed.push(fact);
             }
             break;
         }
@@ -2544,18 +2442,55 @@ pub fn deterministic_compaction_fallback(
     sections.join("\n")
 }
 
-#[must_use]
-/// 模型摘要必须整体装入预算；与本地紧急摘要不同，不能悄悄截断交接内容。
-pub fn complete_compaction_summary_envelope(
-    summary: &str,
-    source_range: CompactionSourceRange,
-    source_tokens: u64,
-    checksum: String,
-    token_budget: u64,
-) -> Option<String> {
-    let rendered =
-        compaction_summary_envelope(summary, source_range, source_tokens, checksum, u64::MAX);
-    (!rendered.is_empty() && estimate_tokens(&rendered) <= token_budget).then_some(rendered)
+/// 已通过完整封装预算检查的模型摘要。交接只消费正文，压缩直接保存同一份序列化结果。
+#[derive(Debug, PartialEq, Eq)]
+pub struct AcceptedCompactionSummary {
+    envelope: CompactionSummaryEnvelope,
+    rendered: String,
+}
+
+impl AcceptedCompactionSummary {
+    pub fn new(
+        text: &str,
+        baseline: &CompactionSummaryEnvelope,
+        token_budget: u64,
+    ) -> Option<Self> {
+        let text = text.trim();
+        if text.is_empty() || baseline.source_range.end < baseline.source_range.start {
+            return None;
+        }
+        let envelope = CompactionSummaryEnvelope::new(
+            text,
+            &baseline.source_range,
+            baseline.token_counts.source,
+            &baseline.checksum,
+        );
+        let rendered = render_compaction_summary_envelope(&envelope);
+        (!rendered.is_empty() && estimate_tokens(&rendered) <= token_budget)
+            .then_some(Self { envelope, rendered })
+    }
+
+    pub fn text(&self) -> &str {
+        &self.envelope.summary
+    }
+
+    pub fn into_rendered(self) -> String {
+        self.rendered
+    }
+}
+
+impl CompactionSummaryEnvelope {
+    fn new(summary: &str, range: &CompactionSourceRange, source: u64, checksum: &str) -> Self {
+        Self {
+            token_counts: CompactionTokenCounts {
+                source,
+                summary: estimate_tokens(summary),
+            },
+            summary: summary.to_owned(),
+            source_range: range.clone(),
+            checksum: checksum.to_owned(),
+        }
+    }
 }
 
 #[must_use]
@@ -2571,15 +2506,8 @@ pub fn compaction_summary_envelope(
         return String::new();
     }
     let render = |summary: &str| {
-        let envelope = CompactionSummaryEnvelope {
-            token_counts: CompactionTokenCounts {
-                source: source_tokens,
-                summary: estimate_tokens(summary),
-            },
-            summary: summary.to_owned(),
-            source_range: source_range.clone(),
-            checksum: checksum.clone(),
-        };
+        let envelope =
+            CompactionSummaryEnvelope::new(summary, &source_range, source_tokens, &checksum);
         render_compaction_summary_envelope(&envelope)
     };
     let rendered = render(summary);
@@ -2659,12 +2587,36 @@ fn empty_compaction_summary_envelope() -> String {
 
 fn compact_text(value: &str, token_budget: u64) -> String {
     let max_chars = usize::try_from(token_budget.saturating_mul(4)).unwrap_or(usize::MAX);
-    let compact = value.split_whitespace().collect::<Vec<_>>().join(" ");
-    compact.chars().take(max_chars).collect()
+    compact_whitespace_prefix(value, max_chars)
 }
 
-fn truncate_to_tokens(value: &str, token_budget: u64) -> String {
-    compact_text(value, token_budget)
+/// 等价于按 Unicode 空白分词、单空格连接后取前 limit 个字符。
+/// 直到下一个非空白字符到达才输出间隔，避免把尾部空白误认为分隔符。
+#[must_use]
+pub fn compact_whitespace_prefix(value: &str, limit: usize) -> String {
+    let mut out = String::with_capacity(value.len().min(limit));
+    let mut space = false;
+    let mut remaining = limit;
+    for ch in value.chars() {
+        if remaining == 0 {
+            break;
+        }
+        if ch.is_whitespace() {
+            space = !out.is_empty();
+            continue;
+        }
+        if space {
+            out.push(' ');
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+            space = false;
+        }
+        out.push(ch);
+        remaining -= 1;
+    }
+    out
 }
 
 #[must_use]
@@ -2913,6 +2865,16 @@ mod tests {
             stable_prefix_token_estimate(&snapshot),
             snapshot.message_manifest[0].estimated_tokens
         );
+
+        // 外部调用者可能只更新了部分公开字段。损坏的并行数组不能污染快照。
+        for (estimates, digests) in [(0, 2), (1, 2), (2, 1), (2, 0)] {
+            let mut partial = plan.clone();
+            partial.message_estimates.truncate(estimates);
+            partial.message_digests.truncate(digests);
+            partial.message_digests.fill("stale".into());
+            let rebuilt = context_snapshot_from_request(SessionId::new(), &partial, &request);
+            assert_eq!(rebuilt.message_manifest, snapshot.message_manifest);
+        }
     }
 
     #[test]

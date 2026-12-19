@@ -446,7 +446,8 @@ impl RuntimeHost {
             Uuid::now_v7()
         ));
         let export_path = path.display().to_string();
-        run_blocking(move || rebuild_rollout_file(&path, &lines)).await??;
+        let writer = RolloutWriter::acquire(path).await?;
+        run_blocking(move || writer.replace(&lines)).await??;
         Ok(RolloutExport {
             thread_id: thread.thread_id,
             session_id: thread.session_id,

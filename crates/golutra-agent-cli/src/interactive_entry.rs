@@ -18,7 +18,7 @@ struct InteractiveArgs {
     task_id: Option<String>,
     #[arg(long)]
     debug: bool,
-    #[arg(long)]
+    #[arg(long, visible_alias = "YOLO")]
     yolo: bool,
     #[arg(long)]
     execution_mode: Option<String>,
@@ -80,6 +80,7 @@ mod tests {
             vec!["golutra-agent"],
             vec!["golutra-agent", "--cwd", "/a b/项目", "--yolo"],
             vec!["golutra-agent", "--resume", "thread-1"],
+            vec!["golutra-agent", "--YOLO", "--resume", "thread-1"],
         ] {
             let input: Vec<OsString> = args.iter().map(OsString::from).collect();
             assert_eq!(interactive_arguments(&input).unwrap(), input[1..]);

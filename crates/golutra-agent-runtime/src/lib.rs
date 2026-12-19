@@ -1435,6 +1435,13 @@ pub fn agent_execution_channel_with_cancellation(
     )
 }
 
+// 预览可能因后台任务延迟展示，主任务的断网恢复策略不应随之改变。
+#[derive(Clone, Copy)]
+enum ProviderCall {
+    Main { show_preview: bool },
+    Summary,
+}
+
 #[derive(Debug)]
 pub(crate) struct AgentLoop<P> {
     provider: P,
@@ -1693,7 +1700,7 @@ where
                 })
                 .collect::<Result<Vec<_>, _>>()?,
         };
-        // Coding profile 从首轮固定暴露已批准的八个 provider 工具；resume
+        // Coding profile 从首轮固定暴露已批准的 provider 工具；resume
         // 继续继承同一 surface。后续 turn 只在 profile/契约明确改变时重建，
         // 避免目标措辞变化打断 provider 前缀缓存。
         let mut provider_tools = provider_tools_for_turn(
@@ -2144,8 +2151,10 @@ where
                                         &mut estimated_cost_microusd,
                                     )
                                     .await
+                                && !record.install_model_summary(summary)
                             {
-                                record.apply_model_summary(&summary);
+                                record.summary_failure =
+                                    Some(SummaryFailure::SourceUnavailable.to_string());
                             }
                             // 取消不能以备用摘要的形式提交历史边界。
                             if control.cancellation.is_cancelled() {
@@ -2347,12 +2356,14 @@ where
                     .tool_executor
                     .has_pending_background_tasks(request.session_id, Some(current_turn_id));
                 let provider_result = self
-                    .complete_with_retry_visibility(
+                    .complete_with_retry(
                         provider_request,
                         runtime_deadline,
                         &mut control,
                         &mut trace,
-                        !defer_stream,
+                        ProviderCall::Main {
+                            show_preview: !defer_stream,
+                        },
                     )
                     .await;
                 let (provider_response, completed_request, attempts_complete) =
@@ -2845,62 +2856,15 @@ where
                 let mut pending_tool_calls = provider_response.tool_calls.into_iter().peekable();
                 let mut stop_after_parallel_batch = false;
                 while let Some(first_tool_call) = pending_tool_calls.next() {
-                    let mut batch_tool_calls = vec![first_tool_call];
-                    let mut batch_kind = if replay_context_active {
-                        ParallelBatchKind::Exclusive
-                    } else {
-                        provider_parallel_batch_kind(
-                            &batch_tool_calls[0],
-                            current_tool_profile,
-                            self.tool_executor.registry(),
-                            &self.tool_executor,
-                        )
-                        .await
-                    };
-                    if current_task_contract.workspace_change
-                        == WorkspaceChangeRequirement::Forbidden
-                        && matches!(
-                            batch_kind,
-                            ParallelBatchKind::KeyedWrite(_)
-                                | ParallelBatchKind::ProcessStart
-                                | ParallelBatchKind::SubagentStart(_)
-                        )
-                    {
-                        batch_kind = ParallelBatchKind::Exclusive;
-                    }
-                    if matches!(
-                        batch_kind,
-                        ParallelBatchKind::SharedRead
-                            | ParallelBatchKind::KeyedWrite(_)
-                            | ParallelBatchKind::ProcessWait(_)
-                            | ParallelBatchKind::ProcessStart
-                            | ParallelBatchKind::SubagentStart(_)
-                            | ParallelBatchKind::SubagentWait(_)
-                    ) {
-                        loop {
-                            if batch_tool_calls.len() >= PARALLEL_READ_CONCURRENCY_LIMIT {
-                                break;
-                            }
-                            let Some(next_tool_call) = pending_tool_calls.peek() else {
-                                break;
-                            };
-                            let next_kind = provider_parallel_batch_kind(
-                                next_tool_call,
-                                current_tool_profile,
-                                self.tool_executor.registry(),
-                                &self.tool_executor,
-                            )
-                            .await;
-                            if !extend_parallel_batch(&mut batch_kind, next_kind) {
-                                break;
-                            }
-                            batch_tool_calls.push(
-                                pending_tool_calls
-                                    .next()
-                                    .expect("peeked tool call must remain available"),
-                            );
-                        }
-                    }
+                    let (batch_kind, batch_tool_calls) = collect_tool_batch(
+                        first_tool_call,
+                        &mut pending_tool_calls,
+                        current_tool_profile,
+                        &self.tool_executor,
+                        replay_context_active,
+                        current_task_contract.workspace_change,
+                    )
+                    .await;
 
                     let mut parallel_call_outcomes = VecDeque::new();
                     if batch_tool_calls.len() > 1
@@ -3058,6 +3022,11 @@ where
                                 runtime_deadline,
                                 self.before_side_effect_recorder.clone(),
                                 control.pause.clone(),
+                                if matches!(batch_kind, ParallelBatchKind::SharedRead) {
+                                    Some(&mut trace)
+                                } else {
+                                    None
+                                },
                             )
                             .await;
                         }
@@ -4585,7 +4554,7 @@ where
         control: &mut AgentExecutionControl,
         trace: &mut F,
         estimated_cost_microusd: &mut Option<u64>,
-    ) -> Option<String>
+    ) -> Option<golutra_agent_context::AcceptedCompactionSummary>
     where
         F: FnMut(AgentLoopTraceEvent) + Send,
     {
@@ -4631,7 +4600,13 @@ where
                 model_id: contract.model_id.clone(),
             });
             let result = self
-                .complete_with_retry_visibility(provider_request, deadline, control, trace, false)
+                .complete_with_retry(
+                    provider_request,
+                    deadline,
+                    control,
+                    trace,
+                    ProviderCall::Summary,
+                )
                 .await;
             let (response, completed_request, attempts_complete) = match result {
                 Ok(result) => result,
@@ -4691,10 +4666,7 @@ where
                 return None;
             }
             match summary_plan.accept(&response) {
-                Ok(summary) => {
-                    record.summary_failure = None;
-                    return Some(summary);
-                }
+                Ok(summary) => return Some(summary),
                 Err(failure) => {
                     record.summary_failure = Some(failure.to_string());
                     if !summary_plan.retry(failure) {
@@ -4705,13 +4677,13 @@ where
         }
     }
 
-    async fn complete_with_retry_visibility<F>(
+    async fn complete_with_retry<F>(
         &self,
         request: ProviderRequest,
         deadline: Option<tokio::time::Instant>,
         control: &mut AgentExecutionControl,
         trace: &mut F,
-        emit_stream: bool,
+        call: ProviderCall,
     ) -> Result<(ProviderResponse, ProviderRequest, bool), provider_session::ProviderSessionError>
     where
         F: FnMut(AgentLoopTraceEvent) + Send,
@@ -4726,6 +4698,7 @@ where
         let request_id = request.request_id;
         let mut active_provider_id = request.provider_id.clone();
         let mut active_model_id = request.model_id.clone();
+        let emit_stream = matches!(call, ProviderCall::Main { show_preview: true });
         let mut recovery_wait_started = None;
         let mut attempts_complete = true;
         let mut on_event = |event| match event {
@@ -4796,7 +4769,7 @@ where
         .with_deadline(deadline)
         .with_input_budget(self.context_builder.budget_limit())
         // 辅助摘要失败可使用本地压缩，不能为其无限等待而阻塞主任务。
-        .with_connection_wait(emit_stream);
+        .with_connection_wait(matches!(call, ProviderCall::Main { .. }));
         let result = session
             .complete(request, &control.cancellation, &mut on_event)
             .await;
@@ -5232,7 +5205,6 @@ impl AgentExecutionControl {
                             let valid_prefix = resolution
                                 .resource_prefix
                                 .as_deref()
-                                .filter(|prefix| !prefix.is_empty())
                                 .filter(|prefix| {
                                     approval_resource_matches(
                                         &request.tool_name,
@@ -5777,6 +5749,50 @@ fn extend_parallel_batch(current: &mut ParallelBatchKind, next: ParallelBatchKin
     }
 }
 
+/// 只取连续且相容的调用。遇到屏障时保留下一项，交给下一批重新判断。
+async fn collect_tool_batch(
+    first: ProviderToolCall,
+    pending: &mut std::iter::Peekable<std::vec::IntoIter<ProviderToolCall>>,
+    profile: AgentToolProfile,
+    executor: &ToolRuntime,
+    replay_exclusive: bool,
+    workspace_change: WorkspaceChangeRequirement,
+) -> (ParallelBatchKind, Vec<ProviderToolCall>) {
+    let mut calls = vec![first];
+    if replay_exclusive {
+        return (ParallelBatchKind::Exclusive, calls);
+    }
+    let registry = executor.registry();
+    let mut kind = provider_parallel_batch_kind(&calls[0], profile, registry, executor).await;
+    if workspace_change == WorkspaceChangeRequirement::Forbidden
+        && matches!(
+            kind,
+            ParallelBatchKind::KeyedWrite(_)
+                | ParallelBatchKind::ProcessStart
+                | ParallelBatchKind::SubagentStart(_)
+        )
+    {
+        return (ParallelBatchKind::Exclusive, calls);
+    }
+    while !matches!(kind, ParallelBatchKind::Exclusive)
+        && calls.len() < PARALLEL_READ_CONCURRENCY_LIMIT
+    {
+        let Some(next) = pending.peek() else { break };
+        if !extend_parallel_batch(
+            &mut kind,
+            provider_parallel_batch_kind(next, profile, registry, executor).await,
+        ) {
+            break;
+        }
+        calls.push(
+            pending
+                .next()
+                .expect("peeked tool call must remain available"),
+        );
+    }
+    (kind, calls)
+}
+
 async fn provider_parallel_batch_kind(
     tool_call: &ProviderToolCall,
     profile: AgentToolProfile,
@@ -5886,6 +5902,7 @@ async fn invoke_parallel_calls(
     runtime_deadline: Option<tokio::time::Instant>,
     before_side_effect_recorder: Option<Arc<dyn BeforeSideEffectRecorder>>,
     pause: watch::Receiver<bool>,
+    live_trace: Option<&mut (dyn FnMut(AgentLoopTraceEvent) + Send)>,
 ) -> VecDeque<ParallelCallOutcome> {
     // 先让整批 checkpoint 完成，再允许任一 mutation 产生副作用；否则一个
     // 成功 checkpoint 可能在同批另一个失败结果返回前提前写入工作区。
@@ -5988,7 +6005,11 @@ async fn invoke_parallel_calls(
         }
     }
 
+    // 纯读进度按到达顺序发出，结果仍由 buffered 按请求顺序提交。
+    // 同一任务轮询的多个 future 共享一个同步回调，锁不会跨越 await。
+    let live_trace = live_trace.map(StdMutex::new);
     let futures = prepared.into_iter().map(|prepared| {
+        let live_trace = live_trace.as_ref();
         let executor = tool_executor.clone();
         let cancellation = cancellation.clone();
         let pause = pause.clone();
@@ -6028,9 +6049,24 @@ async fn invoke_parallel_calls(
                 invocation = invocation.with_deadline(deadline);
             }
             let mut progress = Vec::new();
-            let mut collect_progress = |event| progress.push(event);
+            let mut collect_progress = |event| {
+                if let Some(sink) = live_trace {
+                    if !cancellation.is_cancelled() {
+                        let mut emit = sink
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        emit(AgentLoopTraceEvent::ToolProgress(event));
+                    }
+                } else {
+                    progress.push(event);
+                }
+            };
             let report = match executor
-                .invoke(invocation, cancellation, Some(&mut collect_progress))
+                .invoke(
+                    invocation,
+                    cancellation.clone(),
+                    Some(&mut collect_progress),
+                )
                 .await
             {
                 Ok(report) => report,

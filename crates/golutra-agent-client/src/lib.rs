@@ -202,9 +202,8 @@ pub(crate) use context::{
     conversation_history_contributor, conversation_history_line, effective_model_history_events,
     environment_context_prompt, history_contributors_from_cached_facts, is_history_cache_event,
     load_project_instruction_bundle, memory_context_with_budget, model_prompt_from_payload,
-    preview_from_payload, project_instruction_fingerprint, prompt_from_payload,
-    select_memories_for_context_with_budget, system_prompt, task_contract_from_payload,
-    title_from_payload,
+    preview_from_payload, project_instruction_fingerprint, prompt_from_payload, system_prompt,
+    task_contract_from_payload, title_from_payload,
 };
 pub use debug_export::{
     DebugExportCoordinator, DebugExportManifest, DebugExportReceipt, DebugExportRequest,
@@ -251,9 +250,8 @@ pub(crate) use provider_runtime::{
 };
 pub use rollout::{RolloutEnvelope, RolloutExport, ThreadRebindResult, redact_runtime_value};
 pub(crate) use rollout::{
-    append_rollout_line, append_rollout_line_relaxed, normalize_rebind_source,
-    rebuild_rollout_file, remove_rollout_projection, rollout_line, rollout_path_for_workspace,
-    rollout_projection_files,
+    RolloutWriter, normalize_rebind_source, remove_rollout_projection, rollout_line,
+    rollout_path_for_workspace, rollout_projection_files,
 };
 #[cfg(test)]
 pub(crate) use rollout::{redact_rollout_value, rollout_lock_path};
@@ -311,6 +309,21 @@ pub enum ClientError {
     Evaluation(#[from] EvaluationError),
     #[error("runtime evolution failed")]
     Evolution(#[from] EvolutionError),
+}
+
+// 竞争时释放执行线程。取消等待会直接关闭文件，不遗留阻塞线程或迟到的锁。
+async fn wait_for_file_lock(file: &File, path: &Path) -> Result<(), ClientError> {
+    let mut delay = Duration::from_millis(1);
+    loop {
+        match file.try_lock_exclusive() {
+            Ok(()) => return Ok(()),
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_millis(25));
+            }
+            Err(error) => return Err(ClientError::Io(format!("{}: {error}", path.display()))),
+        }
+    }
 }
 
 async fn wait_for_task_control_cleanup(
@@ -441,7 +454,6 @@ struct RuntimeHostExecutionState {
     provider_route_cache: Arc<StdMutex<ProviderRouteCache>>,
     delegation_admissions: Mutex<HashMap<SessionId, delegation::DelegationAdmission>>,
     delegation_operations: Mutex<HashMap<String, Arc<delegation::DelegationOperation>>>,
-    delegation_notification_lock: Mutex<()>,
     delegation_notification_cache: Mutex<delegation::notifications::NotificationCache>,
     active_work_notify: Notify,
     rollout_threads: Mutex<HashMap<SessionId, Arc<ThreadRecord>>>,
@@ -1877,7 +1889,6 @@ impl RuntimeHost {
                 provider_route_cache: Arc::new(StdMutex::new(ProviderRouteCache::default())),
                 delegation_admissions: Mutex::new(HashMap::new()),
                 delegation_operations: Mutex::new(HashMap::new()),
-                delegation_notification_lock: Mutex::new(()),
                 delegation_notification_cache: Mutex::new(Default::default()),
                 active_work_notify: Notify::new(),
                 rollout_threads: Mutex::new(HashMap::new()),
@@ -2441,27 +2452,13 @@ impl RuntimeHost {
 
     async fn record_event(&self, event: RuntimeEvent) -> Result<(), ClientError> {
         let _writer = self.execution.event_writer.lock().await;
-        let causal_before = self.execution.causal_ledger.lock().await.clone();
-        let event = match self.prepare_canonical_event(event).await {
-            Ok(event) => event,
-            Err(error) => {
-                *self.execution.causal_ledger.lock().await = causal_before;
-                return Err(error);
-            }
-        };
-        let event = match self
+        let event = self.prepare_canonical_event(event).await?;
+        let event = self
             .storage
             .repositories
             .events
             .append_assigning_sequence(event)
-            .await
-        {
-            Ok(event) => event,
-            Err(error) => {
-                *self.execution.causal_ledger.lock().await = causal_before;
-                return Err(error.into());
-            }
-        };
+            .await?;
         self.publish_committed_event(event).await
     }
 
@@ -2483,14 +2480,7 @@ impl RuntimeHost {
         background: Option<&golutra_agent_core::BackgroundResult>,
     ) -> Result<(), ClientError> {
         let _writer = self.execution.event_writer.lock().await;
-        let causal_before = self.execution.causal_ledger.lock().await.clone();
-        let event = match self.prepare_canonical_event(event).await {
-            Ok(event) => event,
-            Err(error) => {
-                *self.execution.causal_ledger.lock().await = causal_before;
-                return Err(error);
-            }
-        };
+        let event = self.prepare_canonical_event(event).await?;
         let committed = if let Some(result) = background {
             self.storage
                 .repositories
@@ -2504,13 +2494,7 @@ impl RuntimeHost {
                 .append_tool_completed_bundle(event, artifacts, evidence)
                 .await
         };
-        let event = match committed {
-            Ok(event) => event,
-            Err(error) => {
-                *self.execution.causal_ledger.lock().await = causal_before;
-                return Err(error.into());
-            }
-        };
+        let event = committed?;
         self.publish_committed_event(event).await
     }
 
@@ -2522,34 +2506,18 @@ impl RuntimeHost {
         receipt_event: RuntimeEvent,
     ) -> Result<CommandClaim, ClientError> {
         let _writer = self.execution.event_writer.lock().await;
-        let causal_before = self.execution.causal_ledger.lock().await.clone();
-        let receipt_event = match self.prepare_canonical_event(receipt_event).await {
-            Ok(event) => event,
-            Err(error) => {
-                *self.execution.causal_ledger.lock().await = causal_before;
-                return Err(error);
-            }
-        };
-        let claim = match self
+        let receipt_event = self.prepare_canonical_event(receipt_event).await?;
+        let claim = self
             .storage
             .repositories
             .events
             .claim_command(idempotency_key, command_id, provisional_ack, receipt_event)
-            .await
-        {
-            Ok(claim) => claim,
-            Err(error) => {
-                *self.execution.causal_ledger.lock().await = causal_before;
-                return Err(error.into());
-            }
-        };
+            .await?;
         if let CommandClaim::Claimed {
             receipt_event: Some(event),
         } = &claim
         {
             self.publish_committed_event(event.clone()).await?;
-        } else {
-            *self.execution.causal_ledger.lock().await = causal_before;
         }
         Ok(claim)
     }
@@ -2562,31 +2530,19 @@ impl RuntimeHost {
         completion_event: RuntimeEvent,
     ) -> Result<(), ClientError> {
         let _writer = self.execution.event_writer.lock().await;
-        let causal_before = self.execution.causal_ledger.lock().await.clone();
-        let completion_event = match self.prepare_canonical_event(completion_event).await {
-            Ok(event) => event,
-            Err(error) => {
-                *self.execution.causal_ledger.lock().await = causal_before;
-                return Err(error);
-            }
-        };
-        let event = match self
+        let completion_event = self.prepare_canonical_event(completion_event).await?;
+        let event = self
             .storage
             .repositories
             .events
             .complete_command(idempotency_key, command_id, ack, completion_event)
-            .await
-        {
-            Ok(event) => event,
-            Err(error) => {
-                *self.execution.causal_ledger.lock().await = causal_before;
-                return Err(error.into());
-            }
-        };
+            .await?;
         self.publish_committed_event(event).await
     }
 
     async fn publish_committed_event(&self, event: RuntimeEvent) -> Result<(), ClientError> {
+        // 持有 event_writer，只有已提交的事件才能成为后继事件的因果父节点。
+        self.execution.causal_ledger.lock().await.seed(&event);
         self.publish_live_event(event.clone());
         // durable append 完成后立即推进热历史；其他进程写入由活动叶节点的
         // 有界刷新发现，不再扫描 session sequence。
@@ -2801,11 +2757,18 @@ impl RuntimeHost {
             event.event_type.class(),
             golutra_agent_protocol::RuntimeEventClass::Control
         ) || event.event_type.is_task_terminal();
-        if durable_boundary {
-            run_blocking(move || append_rollout_line(&path, &line)).await??;
-        } else {
-            run_blocking(move || append_rollout_line_relaxed(&path, &line)).await??;
-        }
+        let sequence = event.sequence_no;
+        let session = event.session_id;
+        let writer = RolloutWriter::acquire(path).await?;
+        writer
+            .append(
+                line,
+                sequence,
+                session,
+                durable_boundary,
+                &self.storage.repositories.events,
+            )
+            .await?;
         Ok(())
     }
 
@@ -2822,6 +2785,9 @@ impl RuntimeHost {
                 last_sequence_no: None,
             });
         };
+        // 先锁定投影再读取快照，避免等待期间发生的追加被旧快照覆盖。
+        let export_path = path.display().to_string();
+        let writer = RolloutWriter::acquire(path).await?;
         let events = self
             .storage
             .repositories
@@ -2834,8 +2800,7 @@ impl RuntimeHost {
             .collect::<Result<Vec<_>, _>>()?;
         let last_sequence_no = events.last().map(|event| event.sequence_no);
         let event_count = events.len();
-        let export_path = path.display().to_string();
-        run_blocking(move || rebuild_rollout_file(&path, &lines)).await??;
+        run_blocking(move || writer.replace(&lines)).await??;
         Ok(RolloutExport {
             thread_id: thread.thread_id,
             session_id: thread.session_id,
@@ -2890,7 +2855,7 @@ impl RuntimeHost {
             return Ok(None);
         };
         let path = paths.command_lock(idempotency_key);
-        run_blocking(move || {
+        let (path, file) = run_blocking(move || {
             let file = OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -2899,12 +2864,11 @@ impl RuntimeHost {
                 .open(&path)
                 .map_err(|error| ClientError::Io(format!("{}: {error}", path.display())))?;
             set_owner_only_file(&path)?;
-            file.lock_exclusive()
-                .map_err(|error| ClientError::Io(format!("{}: {error}", path.display())))?;
-            Ok(file)
+            Ok::<_, ClientError>((path, file))
         })
-        .await?
-        .map(Some)
+        .await??;
+        wait_for_file_lock(&file, &path).await?;
+        Ok(Some(file))
     }
 
     fn try_acquire_session_lease(

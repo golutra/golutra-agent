@@ -1222,6 +1222,73 @@ fn provider_error_message_reads_string_error() {
 }
 
 #[test]
+fn retry_after_preserves_server_delay_across_error_sources() {
+    for seconds in [0, 1, 60, 61, 120, 3600, u64::MAX / 1000] {
+        let millis = seconds * 1000;
+        let expected = Some(Duration::from_secs(seconds));
+        for payload in [
+            json!({"error": {"retry_after": seconds}}),
+            json!({"retry_after_ms": millis}),
+            json!({"error": {"retry_after_ms": millis.to_string()}}),
+            json!({"retry_after": seconds.to_string()}),
+        ] {
+            assert_eq!(provider_error_retry_after(&payload), expected);
+        }
+        for (key, count) in [("retry-after", seconds), ("retry-after-ms", millis)] {
+            let mut headers = HeaderMap::new();
+            headers.insert(key, count.to_string().parse().unwrap());
+            assert_eq!(retry_after_from_headers(&headers), expected);
+        }
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert("retry-after", "120".parse().unwrap());
+    let error = provider_error_from_value(&json!({"retry_after_ms": 1}), Some(429), &headers);
+    assert_eq!(error.retry_after(), Some(Duration::from_secs(120)));
+}
+
+#[test]
+fn retry_after_http_dates_and_invalid_values() {
+    use std::time::SystemTime;
+    let text = httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(120));
+    let target = httpdate::parse_http_date(&text).unwrap();
+    let before = SystemTime::now();
+    let delay = retry_delay_text(&text, false).unwrap();
+    let after = SystemTime::now();
+    assert!(
+        (target.duration_since(after).unwrap()..=target.duration_since(before).unwrap())
+            .contains(&delay)
+    );
+    assert_eq!(
+        retry_delay_text("Thu, 01 Jan 1970 00:00:00 GMT", false),
+        Some(Duration::ZERO)
+    );
+    assert_eq!(
+        retry_delay_text(&u64::MAX.to_string(), false),
+        Some(Duration::from_secs(u64::MAX))
+    );
+    for text in ["", "-1", "+1", "1.5", "invalid", "18446744073709551616"] {
+        assert_eq!(retry_delay_text(text, false), None);
+        assert_eq!(retry_delay_text(text, true), None);
+    }
+}
+
+#[test]
+fn retry_after_stream_error_keeps_nested_and_outer_headers() {
+    for frame in [
+        json!({"type":"error","status":429,"error":{"message":"busy"},"headers":{"Retry-After":"120"}}),
+        json!({"type":"error","error":{"status":429,"headers":{"RETRY-AFTER-MS":120000}}}),
+        json!({"type":"response.failed","response":{"error":{"status":429,"headers":{"retry-after":"120"}}}}),
+        json!({"type":"response.failed","response":{"error":{"status":429},"headers":{"retry-after-ms":"120000"}}}),
+    ] {
+        let capture = stream_error::StreamErrorCapture::default();
+        capture.capture(&frame.to_string());
+        let error = capture.error().unwrap();
+        assert!(error.is_rate_limited());
+        assert_eq!(error.retry_after(), Some(Duration::from_secs(120)));
+    }
+}
+
+#[test]
 fn provider_error_classifies_transient_payload_and_preserves_retry_metadata() {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(

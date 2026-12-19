@@ -48,18 +48,8 @@ cargo run --locked -p golutra-agent-cli -- exec "检查项目"
 
 桌面内置 Agent 和 npm Agent 是同一产品的两份安装，最新版相同构建默认共享 `~/.golutra-agent` 的配置、凭据和历史；它们与 Golutra 桌面自身的 `.golutra` 分离。可显式设置不同 `GOLUTRA_AGENT_HOME` 隔离测试，不按安装来源另造默认数据。
 
-不迁移旧 home，不自动复制旧凭据，不兼容旧 schema。空目录初始化当前 schema 7；非当前版本/checksum 或 Provider v1 明确拒绝并保留数据。并发配置写入、revision 冲突、SQLite 和运行会话锁见[共享数据合同](shared-data-compatibility.md)。共享历史不允许两端同时接管同一运行中会话。
+Agent 不自动复制旧目录或凭据。数据库升级、配置并发写入和会话锁遵循[共享数据合同](shared-data-compatibility.md)。共享历史不允许两端同时接管同一运行中会话。
 
 内置 Agent 随桌面更新，npm Agent 由 npm 更新。任一安装卸载都只处理自己的 payload，不删除共享 home 或项目目录。Agent 不触碰桌面应用、桌面 `golutra` 命令和其数据，也不自动卸载旧命令。
 
-## 桌面项目后续接入清单
-
-本轮未修改桌面项目，后续需独立处理：
-
-1. 前端终端目录和命令健康检查目前使用 `golutra-tui`，改为锁定包中的 `golutra-agent` 绝对路径。入口包括 `src/shared/constants/terminalCatalog.ts`、`src/shared/types/terminal.ts`、`src/stores/terminal/terminalCliHealthStore.ts`。
-2. 后端 `backend/crates/golutra-terminal-engine/src/default_members/golutra_agent.rs` 和 `session/{state,mod}.rs` 使用同一程序选择结果：默认内置，显式外部路径覆盖，不用 PATH 自动挑旧包。
-3. 如显式指定 Agent home，传 `GOLUTRA_AGENT_HOME`；桌面自己的 `.golutra`、bundle identifier 和 IPC 变量不改。
-4. 构建锁定合同 v2 的新版本、平台、架构、URL 和 SHA-256，完整打包；更新和卸载只处理内置原生目录。
-5. 在桌面 PTY/ConPTY 验证启动、恢复、退出和 npm 并存。Agent 原生 smoke 不代替桌面安装器或其他 OS 运行验收。
-
-完整平台矩阵及发布方式见[桌面集成](desktop-integration.md)，当前结果见[命名空间验收](agent-namespace-acceptance.md)。
+平台矩阵和发布要求见[桌面集成](desktop-integration.md)。

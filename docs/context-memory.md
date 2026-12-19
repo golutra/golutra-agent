@@ -10,12 +10,11 @@
 
 - 本文档同时记录当前 Context & Memory 实现和仍保留的目标扩展。
 - 当前主链已实现 `WorkingSummary`、`CompactionRecord`、`ContextSnapshot`、工具输出边界、`MemoryCandidate` 和 `project-scoped retrieval`。
-- P2.5 的完整事实门禁与验收细节见 `runtime-governance-completion-design.md`。
 - `user/global` 长期 memory 晋升、复杂 memory promotion 和重型检索策略属于后续增强，不是第一阶段必做。
 
 ## 当前实现状态
 
-2026-09-22 摘要可靠性更新：自动压缩与 `/compact` 共用预算、完整性验收和一次长度修复；模型摘要不再按字符静默截断，备用压缩独立保留上一份摘要。预算、降级原因和验收边界见 [摘要完整性与失败恢复](compaction-reliability.md)。
+自动压缩与 `/compact` 共用预算、完整性验收和一次长度修复；模型摘要不再按字符静默截断，备用压缩独立保留上一份摘要。预算、降级原因和验收边界见 [摘要完整性与失败恢复](compaction-reliability.md)。
 
 截至 2026-07-24，已落地以下受控骨架：
 

@@ -72,6 +72,7 @@ fn legacy_session_id_option_is_no_longer_accepted() {
 fn yolo_is_global_for_every_tui_entrypoint() {
     for arguments in [
         &["golutra-agent-tui", "--yolo"][..],
+        &["golutra-agent-tui", "--YOLO"][..],
         &["golutra-agent-tui", "--daemon", "--yolo"][..],
         &[
             "golutra-agent-tui",
@@ -322,6 +323,16 @@ fn history_byte_accounting_tracks_trim_replay_and_reset() {
 
 #[test]
 fn tui_history_preserves_oversized_assistant_content_for_resume() {
+    for content in [
+        "中文段落。".repeat(5_000),
+        "a".repeat(80_000),
+        "🧑‍💻\n".repeat(9_000),
+    ] {
+        check_tui_history_preserves_oversized_assistant_content_for_resume(content);
+    }
+}
+
+fn check_tui_history_preserves_oversized_assistant_content_for_resume(content: String) {
     let session_id = SessionId::new();
     let task_id = TaskId::new();
     let mut app = TuiApp::new(
@@ -332,7 +343,7 @@ fn tui_history_preserves_oversized_assistant_content_for_resume() {
         "ready (mock)".to_owned(),
         None,
     );
-    let content = "中文段落。".repeat(5_000);
+
     let event = transcript_event(
         1,
         session_id,
@@ -2653,6 +2664,12 @@ fn chinese_transcript_text_is_contiguous_and_uses_the_terminal_foreground() {
 
 #[test]
 fn history_replay_resizes_before_committing_new_content() {
+    for (initial, width) in [(40, 80), (80, 40), (120, 81), (80, 119)] {
+        check_history_replay_resizes_before_committing_new_content(initial, width);
+    }
+}
+
+fn check_history_replay_resizes_before_committing_new_content(initial: u16, width: u16) {
     let session_id = SessionId::new();
     let mut app = TuiApp::new(
         ThreadId::new(),
@@ -2667,7 +2684,7 @@ fn history_replay_resizes_before_committing_new_content() {
     app.transcript.history.replay_ready = false;
 
     let mut terminal = Terminal::with_options(
-        TestBackend::new(40, 240),
+        TestBackend::new(initial, 240),
         TerminalOptions {
             viewport: Viewport::Inline(4),
         },
@@ -2680,7 +2697,7 @@ fn history_replay_resizes_before_committing_new_content() {
             .expect("replay loading")
     );
 
-    terminal.backend_mut().resize(80, 240);
+    terminal.backend_mut().resize(width, 240);
     let task_id = app.task_id.expect("task id");
     app.events.push(transcript_event(
         1,
@@ -2705,7 +2722,7 @@ fn history_replay_resizes_before_committing_new_content() {
         .flush(&mut terminal, &mut app)
         .expect("resized replay");
     draw_inline_test_frame(&mut terminal, &mut app);
-    assert_eq!(terminal.current_buffer_mut().area.width, 80);
+    assert_eq!(terminal.current_buffer_mut().area.width, width);
     let scrollback = terminal
         .backend()
         .scrollback()
@@ -2730,6 +2747,12 @@ fn history_replay_resizes_before_committing_new_content() {
 
 #[test]
 fn completed_history_keeps_latest_response_next_to_composer() {
+    for width in [80, 81, 119, 120, 160] {
+        check_completed_history_keeps_latest_response_next_to_composer(width);
+    }
+}
+
+fn check_completed_history_keeps_latest_response_next_to_composer(width: u16) {
     let session_id = SessionId::new();
     let task_id = TaskId::new();
     let mut app = TuiApp::new(
@@ -2768,7 +2791,7 @@ fn completed_history_keeps_latest_response_next_to_composer() {
     });
     app.enable_inline_history();
     let mut terminal = Terminal::with_options(
-        TestBackend::new(80, 24),
+        TestBackend::new(width, 24),
         TerminalOptions {
             viewport: Viewport::Inline(12),
         },
@@ -3188,10 +3211,16 @@ fn failed_history_write_does_not_acknowledge_pending_commands() {
 
 #[test]
 fn resume_keeps_an_oversized_latest_response_above_the_composer() {
+    for count in [40, 64, 128] {
+        check_resume_keeps_an_oversized_latest_response_above_the_composer(count);
+    }
+}
+
+fn check_resume_keeps_an_oversized_latest_response_above_the_composer(count: usize) {
     let session_id = SessionId::new();
     let task_id = TaskId::new();
     let turn_id = TurnId::new();
-    let content = (1..=40)
+    let content = (1..=count)
         .map(|row| format!("resumed response row {row}"))
         .collect::<Vec<_>>()
         .join("\n");
@@ -3312,7 +3341,7 @@ fn resume_keeps_an_oversized_latest_response_above_the_composer() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        !live.contains("resumed response row 40"),
+        !live.contains(&format!("resumed response row {count}")),
         "archived resumed content must leave the live composer viewport"
     );
     assert!(
@@ -3490,6 +3519,12 @@ fn oversized_non_tail_response_can_be_archived_atomically() {
 
 #[test]
 fn resumed_turns_remain_contiguous_above_the_composer() {
+    for width in [80, 81, 119, 120, 160] {
+        check_resumed_turns_remain_contiguous_above_the_composer(width);
+    }
+}
+
+fn check_resumed_turns_remain_contiguous_above_the_composer(width: u16) {
     let session_id = SessionId::new();
     let first_task = TaskId::new();
     let second_task = TaskId::new();
@@ -3555,7 +3590,7 @@ fn resumed_turns_remain_contiguous_above_the_composer() {
     });
     app.enable_inline_history();
     let mut terminal = Terminal::with_options(
-        TestBackend::new(80, 40),
+        TestBackend::new(width, 40),
         TerminalOptions {
             viewport: Viewport::Inline(24),
         },
@@ -3589,6 +3624,12 @@ fn resumed_turns_remain_contiguous_above_the_composer() {
 
 #[test]
 fn replay_rebuild_clears_provisional_frame_before_committing_history() {
+    for width in [80, 81, 119, 120, 160] {
+        check_replay_rebuild_clears_provisional_frame_before_committing_history(width);
+    }
+}
+
+fn check_replay_rebuild_clears_provisional_frame_before_committing_history(width: u16) {
     let session_id = SessionId::new();
     let task_id = TaskId::new();
     let mut app = TuiApp::new(
@@ -3622,7 +3663,7 @@ fn replay_rebuild_clears_provisional_frame_before_committing_history() {
     });
     app.enable_inline_history();
     let mut terminal = Terminal::with_options(
-        TestBackend::new(80, 40),
+        TestBackend::new(width, 40),
         TerminalOptions {
             viewport: Viewport::Inline(24),
         },
@@ -3721,6 +3762,12 @@ fn replay_rebuild_clears_provisional_frame_before_committing_history() {
 
 #[test]
 fn resumed_debug_events_remain_contiguous_above_the_composer() {
+    for width in [80, 81, 119, 120, 160] {
+        check_resumed_debug_events_remain_contiguous_above_the_composer(width);
+    }
+}
+
+fn check_resumed_debug_events_remain_contiguous_above_the_composer(width: u16) {
     let session_id = SessionId::new();
     let task_id = TaskId::new();
     let events = (1..=30)
@@ -3751,7 +3798,7 @@ fn resumed_debug_events_remain_contiguous_above_the_composer() {
     ));
     app.enable_inline_history();
     let mut terminal = Terminal::with_options(
-        TestBackend::new(80, 40),
+        TestBackend::new(width, 40),
         TerminalOptions {
             viewport: Viewport::Inline(24),
         },
@@ -3790,7 +3837,7 @@ fn resumed_debug_events_remain_contiguous_above_the_composer() {
 
 #[test]
 fn debug_history_pairs_transcript_with_its_observation_in_terminal_scrollback() {
-    for width in [80, 120, 160] {
+    for width in [80, 81, 119, 120, 160] {
         let session_id = SessionId::new();
         let task_id = TaskId::new();
         let events = (1..=36)
@@ -3935,7 +3982,7 @@ fn debug_observation_history_has_no_blank_rows_between_log_events() {
 
 #[test]
 fn debug_split_history_keeps_both_columns_inside_equal_halves() {
-    for width in [80, 81, 120, 121] {
+    for width in 32..=180 {
         let (transcript_width, developer_width) = debug_pane_widths(width);
         assert_eq!(transcript_width, width / 2);
         assert_eq!(developer_width, width - transcript_width);
@@ -9324,6 +9371,12 @@ fn transcript_detail_reflow_keeps_the_first_visible_projection() {
 
 #[test]
 fn transcript_width_reflow_keeps_the_first_visible_projection() {
+    for width in [40, 54, 79, 99] {
+        check_transcript_width_reflow_keeps_the_first_visible_projection(width);
+    }
+}
+
+fn check_transcript_width_reflow_keeps_the_first_visible_projection(width: u16) {
     let session_id = SessionId::new();
     let task_id = TaskId::new();
     let mut app = TuiApp::new(
@@ -9357,7 +9410,7 @@ fn transcript_width_reflow_keeps_the_first_visible_projection() {
     app.scroll_transcript(TranscriptScrollAction::PageUp, visible_rows);
     let anchor = app.first_visible_transcript_anchor().expect("wide anchor");
 
-    let mut narrow = Terminal::new(TestBackend::new(54, 20)).expect("narrow terminal");
+    let mut narrow = Terminal::new(TestBackend::new(width, 20)).expect("narrow terminal");
     narrow
         .draw(|frame| draw_ui(frame, &mut app))
         .expect("draw narrow transcript");
@@ -11540,6 +11593,12 @@ async fn export_enters_running_before_poll_and_finishes_asynchronously() {
 
 #[test]
 fn start_new_session_resets_visible_tui_state() {
+    for (debug, new_session) in [(true, true), (false, true), (false, false), (true, false)] {
+        check_start_new_session_resets_visible_tui_state(debug, new_session);
+    }
+}
+
+fn check_start_new_session_resets_visible_tui_state(debug: bool, new_session: bool) {
     let original_thread_id = ThreadId::new();
     let original_session_id = SessionId::new();
     let mut app = TuiApp::new(
@@ -11560,7 +11619,7 @@ fn start_new_session_resets_visible_tui_state() {
         residual_risks: Vec::new(),
     });
     app.developer_error = Some("old developer state".to_owned());
-    app.debug_mode = true;
+    app.debug_mode = debug;
     app.command_messages.push(TranscriptItem {
         role: TranscriptRole::System,
         title: "Old".to_owned(),
@@ -11583,7 +11642,11 @@ fn start_new_session_resets_visible_tui_state() {
     app.controller_mode = RuntimeControllerMode::Observer;
     app.last_escape_at = Some(Instant::now());
 
-    app.start_new_session();
+    if new_session {
+        app.start_new_session();
+    } else {
+        app.reset_session_view(ThreadId::new(), SessionId::new());
+    }
 
     assert_ne!(app.thread_id, original_thread_id);
     assert_ne!(app.session_id, original_session_id);
@@ -11599,9 +11662,11 @@ fn start_new_session_resets_visible_tui_state() {
     assert_eq!(app.slash_selected, 0);
     assert!(app.cursor.is_none());
     assert!(app.resume_picker.is_none());
-    assert!(app.debug_mode);
+    assert_eq!(app.debug_mode, debug);
     assert_eq!(app.transcript.scroll.offset_from_bottom, 0);
-    assert_eq!(app.status_message, "new session");
+    if new_session {
+        assert_eq!(app.status_message, "new session");
+    }
 }
 
 #[tokio::test]

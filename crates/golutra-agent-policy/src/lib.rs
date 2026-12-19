@@ -686,6 +686,12 @@ pub struct ParsedShellCommand {
     pub stdin: Option<String>,
 }
 
+/// 客户端和运行时使用同一字符上限，保留资源本身的空白和参数边界。
+#[must_use]
+pub fn valid_approval_resource_prefix(prefix: &str) -> bool {
+    !prefix.is_empty() && prefix.chars().nth(2_048).is_none()
+}
+
 /// Matches an explicit scoped approval against a later policy resource.
 ///
 /// Shell approvals use parsed argv boundaries so an approved command cannot be
@@ -698,7 +704,7 @@ pub fn approval_resource_matches(
     approved_prefix: &str,
     requested_resource: &str,
 ) -> bool {
-    if approved_prefix.is_empty() {
+    if !valid_approval_resource_prefix(approved_prefix) {
         return false;
     }
     if tool_name != "shell" {
@@ -1459,6 +1465,24 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn approval_prefix_limits_unicode_scalars_before_matching() {
+        for (size, valid) in [(0, false), (1, true), (2_048, true), (2_049, false)] {
+            let prefix = "测".repeat(size);
+            assert_eq!(valid_approval_resource_prefix(&prefix), valid);
+            assert_eq!(
+                approval_resource_matches("read_file", &prefix, &prefix),
+                valid
+            );
+        }
+        assert!(approval_resource_matches(
+            "shell",
+            "git log",
+            "git log --all"
+        ));
+        assert!(!approval_resource_matches("shell", "git log", "git login"));
+    }
 
     #[test]
     fn blocks_paths_outside_workspace() {

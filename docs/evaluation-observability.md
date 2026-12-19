@@ -6,7 +6,6 @@
 
 主架构见 `ARCHITECTURE.md`。
 改进候选、回归验证和晋升决策见 `agent-improvement-loop.md`。
-完整 task trace、持久后台作业和真实 regression 的实施记录见 `runtime-governance-completion-design.md`。
 
 ## 当前实现状态
 
@@ -153,63 +152,6 @@ Evaluation / Improvement Projection
 ```
 
 因此，运行时最小观测是执行链路的一部分；完整审计、复盘和改进分析是按需或后台链路。
-
-## 前沿观点的客观采纳
-
-近一年 Agent 研究和工程实践对 Golutra 最有价值的提醒，不是“让模型更会规划”，而是“让运行时更可控”。这些方向已经按成本分层进入当前实现，但不能全部塞进同步模型调用链路。
-
-| 方向 | 对 Golutra 的价值 | 采纳方式 | 局限 |
-| --- | --- | --- | --- |
-| Goal Drift / Planning Drift | 防止长任务逐步偏离用户原始目标 | 加入 `GoalLedger` 和 `GoalAlignmentCheck` | 对齐分数本身仍可能误判，必须保留 evidence 和人可接管 |
-| Runtime Governance | 把目标、策略、风险、预算、审批统一成运行时决策 | 加入 `RuntimeGovernor` / `GovernanceDecision` | 不应把所有判断都同步大模型化，否则成本过高 |
-| Runtime Verification | 任务完成和高风险动作必须有证据 | 加入 `VerificationTier` | 低风险动作不应完整验证，高风险动作不能省略验证 |
-| Event Sampling | 避免完整观测导致存储、索引、评估成本爆炸 | 加入 `EventSamplingPolicy` | raw event 仍需轻量保存，否则恢复和 replay 会断链 |
-| Context Projection Cache | 降低 token，并减少长上下文造成的漂移 | 加入 `ContextProjectionCache` | cache 失效规则必须严格，否则会引用过期状态 |
-
-这些补充有借鉴意义，但不能直接照搬成“每一步都评估、每个事件都索引、每个任务都深度审计”。当前同步主链保留基础 event、LoopDecision、VerificationRecord、Goal/Governor decision 和 minimal PostTaskReview；deep evaluation、candidate/evolution 在终态后由 durable worker 或显式命令运行。Golutra 的设计原则是：
-
-```text
-运行时自用判断必须轻量同步；
-普通用户展示必须克制；
-debug/audit 必须按需展开；
-离线评估必须分层采样。
-```
-
-## 可借鉴的外部平台能力
-
-LangSmith、Braintrust、Promptfoo 这类工具不是 Golutra 的架构模板，但它们在工程上证明了几件事值得吸收：
-
-- `trace / span` 结构：把一次任务拆成可定位的阶段，而不是只有一条聊天记录。
-- `dataset / experiment / scorer`：把失败样本、回归和对比做成可重复实验，而不是只写复盘文字。
-- `red team / safety case`：把 prompt injection、越权调用、敏感信息泄漏和 policy bypass 变成可自动化检查项。
-- `CI` 集成：让评估进入持续集成，而不是只靠人工抽查。
-
-Golutra 只吸收这些方法，不吸收它们的产品定位。对应映射为：
-
-```text
-RuntimeEvent / trace_id / span_id
-DebugProjection / replay trace view
-EvaluationProjection / dataset / scorer
-VerificationRecord / assertion / evidence
-RegressionResult / experiment comparison
-PolicyEvaluation / red team case
-```
-
-推荐保留的最小字段：
-
-```text
-trace_id
-span_id
-parent_span_id
-latency
-token_usage
-cost
-provider
-model
-tool
-```
-
-这些字段的价值主要体现在 DebugProjection、Evaluation Harness 和 regression 对比里，不应把 Golutra 改造成一个纯评测平台。
 
 ## 观测对象
 

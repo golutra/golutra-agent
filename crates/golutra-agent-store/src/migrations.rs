@@ -1,10 +1,10 @@
-//! Exact-schema initialization and explicitly supported v7/v8 → v9 upgrades.
+//! Exact-schema initialization and explicitly supported v7/v8/v9 → v10 upgrades.
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqliteConnection, SqlitePool};
 use tokio::time::sleep;
 
-// Historical v7/v8 checksums are preserved; older binaries reject the v9 ledger.
-pub(crate) const CURRENT_VERSION: i64 = 9;
+// Historical v7/v8/v9 checksums are preserved; older binaries reject the v10 ledger.
+pub(crate) const CURRENT_VERSION: i64 = 10;
 const PREVIOUS_VERSION: i64 = 7;
 const SCHEMA_NAME: &str = "current_runtime_schema";
 const EVENT_CONTRACT: &str = "runtime_event:user_step;runtime_usage_lease:v1";
@@ -220,6 +220,12 @@ const SCHEMA_V7: &[&str] = &[
     "CREATE INDEX idx_context_snapshots_session_created ON context_snapshots (session_id, created_at DESC)",
 ];
 
+// 仅在深评结果已提交、独立文件投影尚未确认时保留，避免重启重跑已获胜的评估。
+const SCHEMA_V10: &[&str] = &[
+    "ALTER TABLE post_task_jobs ADD COLUMN pending_projection_json TEXT",
+    "CREATE INDEX idx_pending_post_task_projection ON post_task_jobs(workspace_id) WHERE pending_projection_json IS NOT NULL",
+];
+
 fn checksum_for_version(version: i64) -> String {
     let mut digest = Sha256::new();
     digest.update(version.to_le_bytes());
@@ -241,6 +247,12 @@ fn checksum_for_version(version: i64) -> String {
             digest.update(statement.as_bytes());
         }
     }
+    if version >= 10 {
+        for statement in SCHEMA_V10 {
+            digest.update([0_u8]);
+            digest.update(statement.as_bytes());
+        }
+    }
     format!("sha256:{:x}", digest.finalize())
 }
 
@@ -250,7 +262,7 @@ fn schema_checksum() -> String {
 
 pub(crate) fn can_upgrade_applied(applied: &[(i64, String, String)]) -> bool {
     matches!(applied, [(version, name, checksum)]
-        if matches!(*version, PREVIOUS_VERSION | 8) && name == SCHEMA_NAME
+        if matches!(*version, PREVIOUS_VERSION | 8 | 9) && name == SCHEMA_NAME
         && *checksum == checksum_for_version(*version))
 }
 
@@ -264,7 +276,7 @@ pub(crate) fn validate_applied(applied: &[(i64, String, String)]) -> Result<(), 
         return Ok(());
     }
     Err(format!(
-        "data_unsupported: expected schema {CURRENT_VERSION} or exact schema 7/8; unknown formats are not migrated; use a new GOLUTRA_AGENT_HOME"
+        "data_unsupported: expected schema {CURRENT_VERSION} or exact schema 7/8/9; unknown formats are not migrated; use a new GOLUTRA_AGENT_HOME"
     ))
 }
 
@@ -349,7 +361,12 @@ async fn initialize_current(connection: &mut SqliteConnection) -> Result<(), Str
         } else {
             &[]
         };
-        for statement in background.iter().chain(super::subagents::SCHEMA) {
+        let subagents = if previous < 9 {
+            super::subagents::SCHEMA
+        } else {
+            &[]
+        };
+        for statement in background.iter().chain(subagents).chain(SCHEMA_V10) {
             sqlx::query(statement)
                 .execute(&mut *connection)
                 .await
@@ -371,6 +388,7 @@ async fn initialize_current(connection: &mut SqliteConnection) -> Result<(), Str
         .iter()
         .chain(super::background::SCHEMA)
         .chain(super::subagents::SCHEMA)
+        .chain(SCHEMA_V10)
     {
         sqlx::query(statement)
             .execute(&mut *connection)
@@ -419,6 +437,34 @@ mod tests {
             .unwrap();
         sqlx::query("INSERT INTO runtime_events VALUES ('preserved',1,'session',NULL,NULL,'TaskCreated','runtime',1,'{}','{}')")
             .execute(pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exact_v9_upgrade_preserves_events_and_adds_projection_column_once() {
+        let pool = empty_pool().await;
+        initialize_previous(&pool).await;
+        for statement in super::super::background::SCHEMA
+            .iter()
+            .chain(super::super::subagents::SCHEMA)
+        {
+            sqlx::query(statement).execute(&pool).await.unwrap();
+        }
+        sqlx::query("UPDATE schema_migrations SET version=9,checksum=?")
+            .bind(checksum_for_version(9))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run(&pool).await.unwrap();
+        run(&pool).await.unwrap();
+        sqlx::query("SELECT pending_projection_json FROM post_task_jobs")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        let saved: String = sqlx::query_scalar("SELECT event_id FROM runtime_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(saved, "preserved");
     }
 
     #[tokio::test]
@@ -589,7 +635,7 @@ mod tests {
             (2, "sha256:golutra-agent-v2-legacy-columns-20260808"),
             (6, "old"),
             (7, "wrong_previous_checksum"),
-            (10, "future"),
+            (CURRENT_VERSION + 1, "future"),
             (CURRENT_VERSION, "wrong"),
         ] {
             let pool = empty_pool().await;

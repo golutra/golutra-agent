@@ -148,6 +148,7 @@ fn exec_accepts_a_positive_per_turn_elapsed_budget() {
 fn yolo_parses_for_embedded_daemon_connect_and_resume_exec() {
     for arguments in [
         vec!["golutra-agent", "exec", "--yolo", "modify files"],
+        vec!["golutra-agent", "exec", "--YOLO", "modify files"],
         vec![
             "golutra-agent",
             "--daemon",
@@ -195,37 +196,6 @@ fn approval_mode_accepts_compatibility_aliases() {
             Command::Exec(ExecArgs { approval_mode, .. }) if approval_mode == expected
         ));
     }
-}
-
-#[test]
-fn repeated_external_evaluation_uses_its_original_trace_binding() {
-    let mut value = serde_json::json!({
-        "base_trace_digest": "auto",
-        "runtime_identity": "auto",
-    });
-
-    apply_external_evaluation_binding_defaults(
-        &mut value,
-        "sha256:current-overlay-trace",
-        "build:current",
-        Some(("sha256:original-source-trace", "build:original")),
-    );
-
-    assert_eq!(value["base_trace_digest"], "sha256:original-source-trace");
-    assert_eq!(value["runtime_identity"], "build:original");
-
-    let mut first_ingest = serde_json::json!({});
-    apply_external_evaluation_binding_defaults(
-        &mut first_ingest,
-        "sha256:current-source-trace",
-        "build:current",
-        None,
-    );
-    assert_eq!(
-        first_ingest["base_trace_digest"],
-        "sha256:current-source-trace"
-    );
-    assert_eq!(first_ingest["runtime_identity"], "build:current");
 }
 
 #[test]
@@ -514,20 +484,6 @@ fn builtin_openai_oauth_resolves_registered_responses_adapter() {
 }
 
 #[test]
-fn evaluation_artifact_base_accepts_a_bare_relative_filename() {
-    let base = evaluation_artifact_base_path(std::path::Path::new("evaluation.json"), None)
-        .expect("relative evaluation base");
-
-    assert_eq!(
-        base,
-        std::env::current_dir()
-            .expect("current directory")
-            .canonicalize()
-            .expect("canonical current directory")
-    );
-}
-
-#[test]
 fn evaluation_ingest_accepts_an_explicit_artifact_base() {
     let cli = Cli::try_parse_from([
         "golutra-agent",
@@ -549,24 +505,6 @@ fn evaluation_ingest_accepts_an_explicit_artifact_base() {
         } if file == std::path::Path::new("/tmp/golutra-agent-run/terminal-bench-evaluation.json")
             && artifact_base == std::path::Path::new("/tmp/terminal-bench-trial")
     ));
-}
-
-#[test]
-fn evaluation_artifact_base_prefers_the_explicit_directory() {
-    let directory = tempfile::tempdir().expect("artifact base");
-    let base = evaluation_artifact_base_path(
-        std::path::Path::new("/unrelated/evaluation.json"),
-        Some(directory.path()),
-    )
-    .expect("explicit artifact base");
-
-    assert_eq!(
-        base,
-        directory
-            .path()
-            .canonicalize()
-            .expect("canonical artifact base")
-    );
 }
 
 #[test]

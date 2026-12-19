@@ -419,10 +419,6 @@ impl OpenAiResponsesProvider {
         on_event: &mut (dyn FnMut(ProviderStreamEvent) + Send),
     ) -> Result<ProviderResponse, ProviderError> {
         let request_started = Instant::now();
-        // The request shape and cache options do not depend on credentials.
-        // Reuse them across a 401 refresh so retries spend their time on the
-        // network instead of rebuilding the full message/tool projection.
-        let chat_request = genai_chat_request(request, ProviderProtocol::OpenAiResponses)?;
         let mut force_refresh = false;
         let mut attempt_count = 0_u32;
         let mut credential_refresh_attempted = false;
@@ -433,6 +429,8 @@ impl OpenAiResponsesProvider {
         let mut terminal_event_ms = None;
         loop {
             attempt_count = attempt_count.saturating_add(1);
+            // 直接移交请求所有权，仅在认证刷新后从同一份输入重建。
+            let chat_request = genai_chat_request(request, ProviderProtocol::OpenAiResponses)?;
             let (token, account_id) = self.resolve_credential(force_refresh).await?;
             let terminal = Arc::new(terminal::ResponsesTerminal::default());
             let options = self
@@ -442,7 +440,7 @@ impl OpenAiResponsesProvider {
                 .client
                 .exec_chat_stream(
                     self.service_target(token.expose_secret())?,
-                    chat_request.clone(),
+                    chat_request,
                     Some(&options),
                 )
                 .await

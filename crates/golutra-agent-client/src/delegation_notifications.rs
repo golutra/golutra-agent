@@ -12,6 +12,8 @@ const MAX_CACHED_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) struct NotificationCache {
     sessions:
         std::collections::HashMap<SessionId, (u64, Arc<tokio::sync::Mutex<NotificationIndex>>)>,
+    // 与可淘汰的历史缓存分开。发布者和排队者持有强引用，不能因缓存驱逐而换锁。
+    publishers: std::collections::HashMap<SessionId, Weak<tokio::sync::Mutex<()>>>,
     clock: u64,
 }
 
@@ -159,12 +161,32 @@ pub(super) async fn status(host: &RuntimeHost, session: SessionId) -> Result<Val
     registry::list(host, session, 0, 16).await
 }
 
+/// 仅串行化同一父会话的查重与落盘，拿到锁引用就释放共享缓存锁。
+pub(crate) async fn publication_guard(
+    host: &RuntimeHost,
+    session: SessionId,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut cache = host.execution.delegation_notification_cache.lock().await;
+        if cache.publishers.len() >= MAX_CACHED_SESSIONS {
+            cache.publishers.retain(|_, lock| lock.strong_count() > 0);
+        }
+        let entry = cache.publishers.entry(session).or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            *entry = Arc::downgrade(&lock);
+            lock
+        })
+    };
+    lock.lock_owned().await
+}
+
 pub(super) async fn publish(
     host: &RuntimeHost,
     request: &ToolRequest,
     result: &Result<TaskDelegationOutput, ClientError>,
 ) -> Result<(), ClientError> {
-    let _guard = host.execution.delegation_notification_lock.lock().await;
+    let _guard = publication_guard(host, request.session_id).await;
     let id = EventId(deterministic_uuid(
         &request.tool_call_id.to_string(),
         "subagent-completion",

@@ -114,6 +114,14 @@ golutra-agent exec --json "总结当前改动"
 `--tool-profile full`，它不会改变模型的 reasoning 设置。普通界面保持简洁；显式 JSON、debug
 和 run bundle 视图可用于查看 token、工具、事件和验证详情。
 
+#### 浏览网页
+
+直接说「用浏览器打开这个网址，检查页面标题和表单」。`coding` 和 `full` 都内置 `open_browser`，无需配置 Skill 或 MCP。工具在 shell 沙箱外使用本机浏览器配置，遵循当前审批策略。登录和验证请在浏览器里完成。
+
+macOS 首次获准调用时，如果找不到 Open Browser，Golutra 会下载适合 Apple 芯片或 Intel 的 [0.3.6 官方安装包](https://github.com/seekskyworld/open-browser/releases/tag/v0.3.6)，校验大小、SHA-256 和开发者签名，再安装到 `/Applications/open-browser.app`。系统目录无写入权限时使用 `~/Applications`。已有安装不会被覆盖。其他系统或旧版用户请手动安装或升级。自定义安装可设置 `GOLUTRA_AGENT_OPEN_BROWSER_ROOT`，指向含 `cli.mjs` 和 `skills/open-browser` 的绝对目录。设置后禁用自动安装。
+
+工具直接调用 `open`、`observe`、`act`。其余操作按 `workspace`、`page`、`files`、`activity` 分组。用 `{"method":"skill"}` 查看原生指南，或用 `{"method":"files","params":{"method":"prepareUpload","describe":true}}` 查询上传参数。上传使用任务输出 ID 或文件名和 Base64 数据，不接受本机路径。
+
 TUI 可以引导首次 provider 配置。非敏感默认值可存放在
 `$GOLUTRA_AGENT_HOME/runtime.json`（全局）或 `<workspace>/.golutra-agent/runtime.json`（项目）；项目值覆盖全局值，session 控制只在内存中生效，显式参数优先。凭据只保存在 owner-only 凭据存储或环境引用中。
 
@@ -136,6 +144,8 @@ cargo run -p golutra-agent-cli -- chat "检查当前工作区"
 cargo run -p golutra-agent-cli -- --cwd "$PWD" exec "运行测试"
 cargo run -p golutra-agent-app-server -- --addr 127.0.0.1:47831
 ```
+
+显式使用 `golutra-agent --yolo` 或 `golutra-agent exec --YOLO "检查项目"` 时，两种大小写等效。Agent 直接执行当前工具集中的操作，包括 `open_browser`，无需逐次同意。该模式允许访问工作区外的文件、执行 Shell 命令，并关闭工具的操作系统沙箱。请仅在可信环境使用。浏览器自身的标签页授权、网站登录和系统权限仍然有效。
 
 通过 Cargo 传递 TUI 参数时，需要在程序参数前加分隔符：
 

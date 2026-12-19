@@ -233,7 +233,132 @@ def retry():
     )
 
 
+def history_cache():
+    # 按原始下标描述交换后删除前缀的效果，-1 表示没有有效摘要。
+    n, cap, k, i, j = Ints("size capacity summary i j")
+    cut = n - cap
+
+    def source(index):
+        return If(And(index == 0, k >= 0, k < cut), k, cut + index)
+
+    domain = And(n > cap, cap > 0, k >= -1, k < n)
+    prove(
+        "history_suffix",
+        And(domain, i >= 0, i < cap, j >= i, j < cap),
+        And(source(i) >= 0, source(j) < n, Or(i == j, source(i) < source(j)),
+            Or(i == 0, source(i) == cut + i)),
+    )
+    pos = If(k < cut, 0, k - cut)
+    prove(
+        "history_summary",
+        And(domain, k >= 0),
+        And(pos >= 0, pos < cap, source(pos) == k),
+    )
+    # 乱序增量和按序回放都选择最大有效序号。-1 为初值。
+    a, b = Ints("prior incoming")
+    next_seq = If(b > a, b, a)
+    prove(
+        "summary_order",
+        And(a >= -1, b >= 0),
+        And(next_seq >= a, next_seq >= b, next_seq == If(a > b, a, b)),
+    )
+
+
+def context_budget():
+    # 按字符计量，固定开销含标题或换行与置信度。饱和上限只会收紧预算。
+    budget, used, left, overhead, body = Ints("budget used left overhead body")
+    cost = overhead + body
+    prove(
+        "memory_join",
+        And(used >= 0, left >= 0, used + left <= 4 * budget, overhead >= 0,
+            body > 0, body <= If(left > overhead, left - overhead, 0)),
+        And(left >= cost, (used + cost + 3) / 4 <= budget),
+    )
+    # 进入非截断分支需要额外一个 token。截短后的长事实永远不能进入该分支。
+    (size,) = Ints("normalized_length")
+    prefix = If(size > 4 * budget, 4 * budget, size)
+    accepts = used + (prefix + 3) / 4 + 1 <= budget
+    prove(
+        "fallback_prefix",
+        And(budget >= 0, used >= 0, size > 0),
+        And(accepts == (used + (size + 3) / 4 + 1 <= budget),
+            Or(Not(accepts), prefix == size)),
+    )
+
+
+def prefix_step():
+    # 每步开始时已经输出完整的已读前缀，space 仅标记尚未确认的词间空白。
+    n, limit = Ints("written limit")
+    space, whitespace = Bools("space whitespace")
+    # 参考分词器的下一个非空白字符可能还要补一个分隔符。
+    full = If(whitespace, n, n + If(space, 2, 1))
+    after_space = If(space, n + 1, n)
+    written = If(whitespace, n, If(after_space == limit, after_space, after_space + 1))
+    prove(
+        "prefix_length",
+        And(n >= 0, n < limit, Or(Not(space), n > 0)),
+        And(written <= limit, written == If(full < limit, full, limit)),
+    )
+
+
+def parallel_reports():
+    # 准备阶段按源顺序得到 n 个请求。调度可乱序完成，但 buffered 按输入次序给出结果。
+    count, popped, offset = Ints("count popped offset")
+    # 已出队 popped 个结果时，余队中第 offset 项来自 popped + offset。
+    prove(
+        "parallel_pop",
+        And(count > 0, popped >= 0, popped < count, offset >= 0,
+            offset < count - popped - 1),
+        And(popped + (offset + 1) == (popped + 1) + offset,
+            (popped + 1) + offset < count),
+    )
+
+
+def queued_turn_state():
+    # 0 表示无载荷，正整数代表任意 JSON 值。无关事件不改变已有状态。
+    # 归纳假设为上一前缀的逐条归约等于最后相关行解码，空历史均为 0。
+    folded, previous, value, kind = Ints("folded previous value kind")
+    (same_turn,) = Bools("same_turn")
+    writes = Or(kind == 1, kind == 2)
+    clears = Or(kind == 3, kind == 4)
+    step = If(same_turn, If(writes, value, If(clears, 0, folded)), folded)
+    selected = If(And(same_turn, kind >= 1, kind <= 4), If(kind <= 2, value, 0), previous)
+    prove(
+        "queued_turn_induction",
+        And(folded == previous, previous >= 0, value >= 0),
+        step == selected,
+    )
+
+
+def rollout_gap():
+    # 已提交行的序号唯一且按整数递增。序号相邻时跳过区间查询不会漏行。
+    last, current, candidate = Ints("last current candidate")
+    (same_session,) = Bools("same_session")
+    missing = And(same_session, candidate > last, candidate < current)
+    probe = And(current != last + 1, missing)
+    prove("rollout_gap", And(last >= 0, current > last), probe == missing)
+
+
+def evaluation_claim():
+    # 假设同一作业的重新领取严格增加代次，旧执行者即使复用 worker 名也不能提交。
+    attempt, stored, now, deadline = Ints("attempt stored now deadline")
+    owner, running = Bools("owner running")
+    commit = And(owner, running, attempt == stored, deadline > now)
+    prove(
+        "evaluation_claim",
+        And(attempt > 0, stored >= attempt, Or(stored > attempt, now >= deadline)),
+        Not(commit),
+    )
+
+
 if __name__ == "__main__":
+    queued_turn_state()
+    rollout_gap()
+    evaluation_claim()
+    prefix_step()
+    parallel_reports()
+    history_cache()
+    context_budget()
     framing()
     queue()
     viewport()

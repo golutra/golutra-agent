@@ -2,8 +2,8 @@
 //! 这里只规划请求，不执行网络或改写历史；安装前必须保留完整摘要封装。
 
 use golutra_agent_context::{
-    CompactionSummaryEnvelope, ContextBuilder, compaction_summary_from_context_content,
-    complete_compaction_summary_envelope, context_snapshot_from_request,
+    AcceptedCompactionSummary, CompactionSummaryEnvelope, ContextBuilder,
+    compaction_summary_from_context_content, context_snapshot_from_request,
     parse_compaction_summary_envelope,
 };
 use golutra_agent_core::{
@@ -186,8 +186,11 @@ impl CompactionSummaryPlan {
         Ok((request, snapshot))
     }
 
-    /// 验收结束原因、正文与封装预算；成功返回未经截断的正文。
-    pub fn accept(&self, response: &ProviderResponse) -> Result<String, SummaryFailure> {
+    /// 只验收完整正文，所有路径复用同一份预算内封装。
+    pub fn accept(
+        &self,
+        response: &ProviderResponse,
+    ) -> Result<AcceptedCompactionSummary, SummaryFailure> {
         if response.finish_reason == ProviderFinishReason::Length {
             return Err(SummaryFailure::OutputTruncated);
         }
@@ -200,19 +203,8 @@ impl CompactionSummaryPlan {
             .map(|message| message.content.trim())
             .filter(|text| !text.is_empty())
             .ok_or(SummaryFailure::Empty)?;
-        self.envelope(text).ok_or(SummaryFailure::StorageTooSmall)?;
-        Ok(text.to_owned())
-    }
-
-    /// 两条调用路径用同一完整封装检查，不经过截取前缀的备用摘要函数。
-    pub fn envelope(&self, text: &str) -> Option<String> {
-        complete_compaction_summary_envelope(
-            text,
-            self.envelope.source_range.clone(),
-            self.envelope.token_counts.source,
-            self.envelope.checksum.clone(),
-            self.storage_tokens,
-        )
+        AcceptedCompactionSummary::new(text, &self.envelope, self.storage_tokens)
+            .ok_or(SummaryFailure::StorageTooSmall)
     }
 
     /// 只对长度相关失败做一次有变化的重试，不能变成辅助任务的无限纠偏循环。

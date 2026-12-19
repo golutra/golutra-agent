@@ -1014,7 +1014,7 @@ async fn inspect_accepts_yolo_and_marks_the_full_screen() {
             "--embedded",
             "--resume",
             "inspect-yolo-session",
-            "--yolo",
+            "--YOLO",
             "--view",
             "screen",
             "--format",

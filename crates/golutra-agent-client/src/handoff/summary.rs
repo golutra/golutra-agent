@@ -133,9 +133,7 @@ impl RuntimeHost {
             )
             .await?
             .map_err(|failure| invalid(format!("handoff failed: {failure}")))?;
-        let summary = parse_compaction_summary_envelope(&envelope)
-            .ok_or_else(|| invalid("handoff summary is invalid"))?
-            .summary;
+        let summary = envelope.text();
         Ok(HandoffResult::Draft {
             draft: format!("{summary}\n\nSource conversation: {}", parent.thread_id),
         })

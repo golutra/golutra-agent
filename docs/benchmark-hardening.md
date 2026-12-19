@@ -191,21 +191,6 @@ causal comparison
 - `counterfactual set`
   比较单层策略变化对质量、成本和安全的影响
 
-## 第一阶段落地建议
-
-- 先把失败任务沉淀成 replay / regression case。
-- benchmark 与真实任务轨迹要能通过 artifact/evidence 建关联。
-- 评测结果必须记录 harness 和 scaffold，而不是只记 score。
-- 分数变化必须同时看：
-  - `score`
-  - `total_tokens`
-  - `cost`
-  - `runtime`
-  - `utility_score`
-  - `security_score`
-  - `artifact_delivery_status`
-  - `failure_taxonomy`
-
 ## P0 验收口径
 
 - benchmark run 能唯一定位 dataset / harness / scaffold 版本。

@@ -1675,9 +1675,10 @@ def _trace_token_usage(trial_root: Path) -> tuple[int, int]:
         record = event.get("payload", {}).get("record", {})
         recorded_input = record.get("input_tokens")
         recorded_output = record.get("output_tokens")
-        if isinstance(recorded_input, int) and recorded_input >= 0:
+        # JSON 布尔值在 Python 中继承 int，不能计入提供商用量。
+        if type(recorded_input) is int and recorded_input >= 0:
             input_tokens += recorded_input
-        if isinstance(recorded_output, int) and recorded_output >= 0:
+        if type(recorded_output) is int and recorded_output >= 0:
             output_tokens += recorded_output
     return input_tokens, output_tokens
 

@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use golutra_agent_core::{
     ArtifactId, ArtifactRecord, BackgroundResult, CommandId, ContextSnapshot, EvidenceId,
     EvidenceRecord, PostTaskJob, PostTaskJobId, PostTaskJobStatus, SessionId, TaskId, ThreadId,
-    VerificationPlan,
+    TurnId, VerificationPlan,
 };
 use golutra_agent_protocol::{
     ArtifactReadRequest, CommandAck, RuntimeEvent, SessionCursor, SessionRangeDirection,
@@ -107,6 +107,53 @@ impl EventRepository {
         self.store
             .load_events(session_id, task_id, after_sequence_no)
             .await
+    }
+
+    /// 排队状态只由最后一条入队、编辑、开始或取消事件决定。
+    pub async fn latest_turn_queue_event(
+        &self,
+        session_id: SessionId,
+        task_id: TaskId,
+        turn_id: TurnId,
+    ) -> StoreResult<Option<RuntimeEvent>> {
+        let row = sqlx::query_scalar::<_, String>(
+            r#"
+            SELECT event_json FROM runtime_events
+            WHERE session_id = ? AND task_id = ? AND turn_id = ?
+              AND event_type IN ('TurnQueued', 'TurnUpdated', 'TurnStarted', 'TurnCancelled')
+            ORDER BY sequence_no DESC LIMIT 1
+            "#,
+        )
+        .bind(session_id.to_string())
+        .bind(task_id.to_string())
+        .bind(turn_id.to_string())
+        .fetch_optional(&self.store.pool)
+        .await?;
+        let Some(row) = row else { return Ok(None) };
+        let event: RuntimeEvent = serde_json::from_str(&row)?;
+        if event.session_id != session_id
+            || event.task_id != Some(task_id)
+            || event.turn_id != Some(turn_id)
+        {
+            return Err(super::StoreError::InvalidId(event.id.to_string()));
+        }
+        Ok(Some(event))
+    }
+
+    /// 序号全局递增，跨会话跳号时只检查区间内是否有本会话的遗漏。
+    pub async fn has_events_between(
+        &self,
+        session: SessionId,
+        after: u64,
+        before: u64,
+    ) -> StoreResult<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE session_id=? AND sequence_no>? AND sequence_no<?)"
+        )
+        .bind(session.to_string())
+        .bind(i64::try_from(after).unwrap_or(i64::MAX))
+        .bind(i64::try_from(before).unwrap_or(i64::MAX))
+        .fetch_one(&self.store.pool).await?)
     }
 
     pub async fn latest_model_history(
@@ -348,6 +395,157 @@ pub struct DurableJobRepository {
 }
 
 impl DurableJobRepository {
+    /// 领取记录同时是栅栏。拿到 SQLite 写锁后才读时钟，避免排队期间已过期的
+    /// 执行者在恢复或再次领取前写入结果。事件与状态始终在同一事务内提交。
+    pub async fn transition_with_events(
+        &self,
+        job: &PostTaskJob,
+        worker_id: &str,
+        mut events: Vec<RuntimeEvent>,
+        projection: Option<&str>,
+        error: Option<&str>,
+    ) -> StoreResult<Vec<RuntimeEvent>> {
+        use golutra_agent_protocol::RuntimeEventType as Kind;
+        let Some(last) = events.last() else {
+            return Ok(Vec::new());
+        };
+        let (status, previous) = match last.event_type {
+            Kind::PostTaskJobStarted => ("running", "leased"),
+            Kind::PostTaskJobCompleted
+                if projection.is_some()
+                    && events
+                        .iter()
+                        .any(|e| e.event_type == Kind::EvaluationCompleted) =>
+            {
+                ("succeeded", "running")
+            }
+            Kind::RetryScheduled if job.attempt < job.max_attempts => ("queued", "running"),
+            Kind::PostTaskJobFailed if job.attempt >= job.max_attempts => ("failed", "running"),
+            _ => {
+                return Err(super::StoreError::InvalidBackgroundOperation(
+                    "invalid evaluation transition".into(),
+                ));
+            }
+        };
+        if events
+            .iter()
+            .any(|e| e.task_id != Some(job.task_id) || e.session_id.to_string() != job.session_id)
+            || (projection.is_some() != (status == "succeeded"))
+            || last.payload.get("job_id").and_then(|value| value.as_str())
+                != Some(job.job_id.to_string().as_str())
+        {
+            return Err(super::StoreError::InvalidBackgroundOperation(
+                "mismatched evaluation event".into(),
+            ));
+        }
+        let Some(expires) = job.lease_expires_at else {
+            return Ok(Vec::new());
+        };
+        let mut tx = self.store.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = chrono::Utc::now();
+        if expires <= now {
+            tx.rollback().await?;
+            return Ok(Vec::new());
+        }
+        let refs = if status == "succeeded" {
+            vec![format!("evaluation:{}", job.task_id)]
+        } else {
+            vec![]
+        };
+        let changed = sqlx::query(
+            "UPDATE post_task_jobs SET status=?1, result_refs_json=?2, last_error=?3,
+                pending_projection_json=?4,
+                started_at=CASE WHEN ?1='running' THEN ?5 ELSE started_at END,
+                completed_at=CASE WHEN ?1 IN ('succeeded','failed') THEN ?5 END,
+                lease_owner=CASE WHEN ?1='running' THEN lease_owner END,
+                lease_expires_at=CASE WHEN ?1='running' THEN lease_expires_at END
+             WHERE job_id=?6 AND workspace_id=?7 AND session_id=?8 AND task_id=?9
+               AND status=?10 AND lease_owner=?11 AND attempt=?12 AND lease_expires_at=?13",
+        )
+        .bind(status)
+        .bind(serde_json::to_string(&refs)?)
+        .bind(error)
+        .bind(projection)
+        .bind(now.to_rfc3339())
+        .bind(job.job_id.to_string())
+        .bind(&job.workspace_id)
+        .bind(&job.session_id)
+        .bind(job.task_id.to_string())
+        .bind(previous)
+        .bind(worker_id)
+        .bind(i64::from(job.attempt))
+        .bind(expires.to_rfc3339())
+        .execute(&mut *tx)
+        .await?;
+        if changed.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(Vec::new());
+        }
+        for event in &mut events {
+            event.sequence_no = super::next_sequence_in_transaction(&mut tx).await?;
+            super::append_event_in_transaction(&mut tx, event).await?;
+        }
+        tx.commit().await?;
+        Ok(events)
+    }
+
+    pub async fn pending_projections(&self, workspace: &str) -> StoreResult<Vec<PostTaskJob>> {
+        let rows = sqlx::query(
+            "SELECT job_id, kind, workspace_id, session_id, task_id, input_refs_json, status,
+                    attempt, max_attempts, lease_owner, lease_expires_at, result_refs_json,
+                    last_error, created_at, started_at, completed_at
+             FROM post_task_jobs WHERE workspace_id = ? AND pending_projection_json IS NOT NULL",
+        )
+        .bind(workspace)
+        .fetch_all(&self.store.pool)
+        .await?;
+        rows.into_iter()
+            .map(super::post_task_job_from_row)
+            .collect()
+    }
+
+    pub async fn has_pending_projection(&self, job: &PostTaskJob) -> StoreResult<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM post_task_jobs WHERE job_id=? AND workspace_id=?
+                AND pending_projection_json IS NOT NULL)",
+        )
+        .bind(job.job_id.to_string())
+        .bind(&job.workspace_id)
+        .fetch_one(&self.store.pool)
+        .await?)
+    }
+
+    pub async fn pending_projection(&self, job: &PostTaskJob) -> StoreResult<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT pending_projection_json FROM post_task_jobs
+             WHERE job_id=? AND workspace_id=? AND pending_projection_json IS NOT NULL",
+        )
+        .bind(job.job_id.to_string())
+        .bind(&job.workspace_id)
+        .fetch_optional(&self.store.pool)
+        .await?)
+    }
+
+    /// 出错时保留待重建数据，但不能让已结束的 worker 永久阻止宿主退出。
+    pub async fn finish_projection(
+        &self,
+        job: &PostTaskJob,
+        error: Option<&str>,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE post_task_jobs SET last_error=?1,
+                pending_projection_json=CASE WHEN ?1 IS NOT NULL THEN pending_projection_json END
+             WHERE job_id=?2 AND workspace_id=?3 AND status='succeeded'
+                AND pending_projection_json IS NOT NULL",
+        )
+        .bind(error)
+        .bind(job.job_id.to_string())
+        .bind(&job.workspace_id)
+        .execute(&self.store.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn get_for_task(&self, task_id: TaskId) -> StoreResult<Option<PostTaskJob>> {
         self.store.post_task_job(task_id).await
     }

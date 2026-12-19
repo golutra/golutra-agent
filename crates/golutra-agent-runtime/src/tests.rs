@@ -3940,7 +3940,7 @@ async fn semantic_compaction_records_usage_without_exposing_summary_stream() {
         )
         .await
         .expect("semantic summary");
-    assert!(record.apply_model_summary(&summary));
+    assert!(record.install_model_summary(summary));
     let envelope = parse_compaction_summary_envelope(&record.summary).expect("envelope");
     let snapshot_id = trace.iter().find_map(|event| match event {
         AgentLoopTraceEvent::ContextSnapshotCaptured { snapshot, .. } => {
@@ -6563,7 +6563,7 @@ fn parallel_read_candidate_enforces_the_active_tool_profile() {
             .iter()
             .any(|tool| tool.tool_name == "external_hidden_read")
     );
-    assert_eq!(coding_tools.len(), 8);
+    assert_eq!(coding_tools.len(), 9);
 
     let none_tools = provider_tools_for_turn(
         &executor
@@ -6600,6 +6600,7 @@ fn coding_tool_surface_is_stable_across_objectives() {
         "shell_session",
         "subagent",
         "runtime_status",
+        "open_browser",
     ];
     let selected = provider_tools_for_turn(
         &all_tools,
@@ -6680,7 +6681,7 @@ fn coding_tool_surface_retains_declared_capabilities_without_keyword_matching() 
         executor.registry(),
         "implement the task and keep the code maintainable",
     );
-    assert_eq!(generic.len(), 8);
+    assert_eq!(generic.len(), 9);
 
     let long_task = provider_tools_for_turn(
         &all_tools,
@@ -6689,7 +6690,7 @@ fn coding_tool_surface_retains_declared_capabilities_without_keyword_matching() 
         executor.registry(),
         "complete this long-running task and keep the code maintainable",
     );
-    assert_eq!(long_task.len(), 8);
+    assert_eq!(long_task.len(), 9);
 
     let explicit = provider_tools_for_turn(
         &all_tools,
@@ -6698,7 +6699,7 @@ fn coding_tool_surface_retains_declared_capabilities_without_keyword_matching() 
         executor.registry(),
         "run the test suite as a background process and wait for the process state",
     );
-    assert_eq!(explicit.len(), 8);
+    assert_eq!(explicit.len(), 9);
 
     let server = provider_tools_for_turn(
         &all_tools,
@@ -6707,7 +6708,7 @@ fn coding_tool_surface_retains_declared_capabilities_without_keyword_matching() 
         executor.registry(),
         "start a long-running server and wait for the process state",
     );
-    assert_eq!(server.len(), 8);
+    assert_eq!(server.len(), 9);
 
     let read_only = provider_tools_for_turn(
         &all_tools,
@@ -6742,7 +6743,7 @@ fn stable_tool_surface_expands_once_and_does_not_shrink_with_objective_text() {
         executor.registry(),
         "update the ledger files",
     );
-    assert_eq!(initial.len(), 8);
+    assert_eq!(initial.len(), 9);
 
     let expanded_candidate = provider_tools_for_turn(
         &all_tools,
@@ -6759,7 +6760,7 @@ fn stable_tool_surface_expands_once_and_does_not_shrink_with_objective_text() {
         executor.registry(),
         true,
     );
-    assert_eq!(expanded.len(), 8);
+    assert_eq!(expanded.len(), 9);
     let expanded_digest = provider_tool_snapshot(&expanded).2;
 
     let narrowed_candidate = provider_tools_for_turn(
@@ -6777,7 +6778,7 @@ fn stable_tool_surface_expands_once_and_does_not_shrink_with_objective_text() {
         executor.registry(),
         true,
     );
-    assert_eq!(retained.len(), 8);
+    assert_eq!(retained.len(), 9);
     assert_eq!(provider_tool_snapshot(&retained).2, expanded_digest);
 
     let forbidden = TaskContract {
@@ -6982,6 +6983,71 @@ fn coding_profile_keeps_builtin_coding_capabilities_and_hides_undeclared_extensi
         ),
         Some("the active tool profile disables provider tools")
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn parallel_read_progress_releases_slow_sibling_before_ordered_commit() {
+    #[derive(Debug)]
+    struct GatedReads(Arc<Notify>);
+
+    #[async_trait]
+    impl golutra_agent_tools::ToolReplayBackend for GatedReads {
+        async fn replay(&self, request: &ToolRequest) -> Result<ToolResultEnvelope, ToolError> {
+            if request.arguments["path"] == "first.txt" {
+                self.0.notified().await;
+            }
+            Ok(objective_test_report("read_file", None).envelope)
+        }
+    }
+
+    let workspace = tempdir().unwrap();
+    let gate = Arc::new(Notify::new());
+    let executor = BasicToolExecutor::new(WorkspacePolicy::new(workspace.path()).unwrap())
+        .with_replay_backend(Arc::new(GatedReads(gate.clone())));
+    let provider = ParallelReadProvider {
+        calls: Arc::new(AtomicUsize::new(0)),
+        saw_source_order: Arc::new(AtomicBool::new(false)),
+        mixed_batch: false,
+        contract: MockProvider::text_response("unused").contract(),
+    };
+    let ordered = provider.saw_source_order.clone();
+    let agent = AgentLoop::new(provider, ContextBuilder::default(), executor);
+    let mut ids = Vec::new();
+    let mut ready = Vec::new();
+    let run = agent.run_with_trace(
+        AgentTaskRequest {
+            session_id: SessionId::new(),
+            task_id: TaskId::new(),
+            turn_id: TurnId::new(),
+            objective: "inspect both files".to_owned(),
+            completion_criteria: Vec::new(),
+            output_schema: None,
+            touched_code: false,
+            contributors: Vec::new(),
+            tools: vec!["read_file".to_owned()],
+        },
+        |event| match event {
+            AgentLoopTraceEvent::ToolStarted { tool_call_id, .. } => ids.push(tool_call_id),
+            AgentLoopTraceEvent::ToolProgress(progress)
+                if progress.phase == ToolProgressPhase::Completed =>
+            {
+                ready.push(progress.tool_call_id);
+                // 只有第二个读取的进度已送达，才允许第一个读取结束。
+                if ids.get(1) == Some(&progress.tool_call_id) {
+                    gate.notify_one();
+                }
+            }
+            _ => {}
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(3), run)
+        .await
+        .expect("fast read progress must not wait for its sibling")
+        .unwrap();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ready, [ids[1], ids[0]]);
+    assert!(ordered.load(Ordering::SeqCst));
 }
 
 #[cfg(unix)]

@@ -687,19 +687,14 @@ impl RuntimeHost {
         );
         let mut optional_budget = remaining_budget.saturating_sub(recent_history_reserve);
 
-        let memories = select_memories_for_context_with_budget(
-            memories?,
-            optional_budget.min(MAX_MEMORY_CONTEXT_TOKENS),
-        );
+        let (memories, content) =
+            memory_context_with_budget(memories?, optional_budget.min(MAX_MEMORY_CONTEXT_TOKENS));
         let memory_contributor = (!memories.is_empty()).then(|| ContextContributor {
             name: "memory".to_owned(),
             // memory 是每个任务变化的证据，把它放在 user context，避免
             // rust-genai 将动态内容拼进静态 system prompt，破坏前缀缓存。
             role: ProviderRole::User,
-            content: memory_context_with_budget(
-                &memories,
-                optional_budget.min(MAX_MEMORY_CONTEXT_TOKENS),
-            ),
+            content,
             token_budget_hint: 0,
             source_refs: memories
                 .iter()

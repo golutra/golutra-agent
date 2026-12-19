@@ -6,6 +6,29 @@ follow [Semantic Versioning](https://semver.org/) where applicable.
 
 ## [Unreleased]
 
+## [4.0.2] - 2026-12-19
+
+### Added
+
+- Built-in `open_browser` support for the Open Browser 0.3.6 grouped API.
+  On macOS the first authorized call can install the signed browser if missing.
+- Support waiting for several child sessions in a single request.
+
+### Changed
+
+- Remove the previous browser integrations, streamline provider streaming
+  and narrow reads during session updates and replay.
+- Upgrade supported schema 7, 8 and 9 stores to schema 10 for durable
+  evaluation scheduling. Stop and update all runtimes sharing the Agent
+  home before opening it. See the [upgrade notes](docs/releases/v4.0.2.md).
+
+### Fixed
+
+- Recover pending evaluations after restart and fence expired workers.
+- Respect provider retry timing and handle path-shaped TUI input correctly.
+- Update the TypeScript SDK development lockfile for `minimatch` and its
+  matching helper. Generated protocol types are unchanged.
+
 ## [4.0.1] - 2026-11-18
 
 ### Fixed
@@ -55,8 +78,7 @@ follow [Semantic Versioning](https://semver.org/) where applicable.
   runtimes sharing that home before continuing. Unsupported schemas are rejected.
 - Publish the npm launcher and six native Linux/macOS/Windows x64/arm64 packages
   through the existing verified release workflow.
-- See [release notes](docs/releases/v4.0.0.md) and the
-  [implementation validation](docs/subagent-delivery-refactor-2026-11-17.md).
+- See the [release notes](docs/releases/v4.0.0.md).
 
 ## [0.3.9] - 2026-10-12
 
@@ -291,7 +313,7 @@ follow [Semantic Versioning](https://semver.org/) where applicable.
   patch regressions, plus reproducible cross-domain coding comparisons.
 - Archived favorable and unfavorable samples. Short coding comparisons and a
   120-second connection-outage test do not establish universal or multi-hour
-  superiority over other agents; see the dated research reports in `docs/`.
+  superiority over other agents.
 
 ## [0.3.1] - 2026-09-19
 

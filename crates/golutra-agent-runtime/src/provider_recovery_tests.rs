@@ -297,6 +297,39 @@ async fn retry_after_120_seconds_is_not_shortened() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn retry_after_respects_shorter_deadline_even_at_extreme_values() {
+    for delay in [
+        Duration::from_secs(120),
+        Duration::from_millis(u64::MAX),
+        Duration::MAX,
+    ] {
+        let mut provider = capacity_provider(1);
+        provider.error = provider.error.with_metadata(ProviderErrorMetadata {
+            http_status: Some(503),
+            retry_after: Some(delay),
+            ..Default::default()
+        });
+        let started = Instant::now();
+        let budget = Duration::from_secs(30);
+        let error = ProviderSession::new(&provider, None, ProviderSessionPolicy::default())
+            .with_deadline(Some(started + budget))
+            .complete(
+                super::tests::request(),
+                &CancellationToken::new(),
+                &mut |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ProviderSessionError::DeadlineExceeded { .. }
+        ));
+        assert_eq!(started.elapsed(), budget);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn auth_protocol_and_explicit_client_errors_fail_without_waiting() {
     for error in [
         ProviderError::Malformed {
@@ -339,24 +372,61 @@ async fn auth_protocol_and_explicit_client_errors_fail_without_waiting() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn auxiliary_summary_requests_keep_bounded_connection_retries() {
-    let provider = FaultProvider::offline(usize::MAX);
-    let policy = ProviderSessionPolicy {
-        enable_transport_fallback: false,
-        ..Default::default()
-    };
-    assert!(
-        ProviderSession::new(&provider, None, policy)
-            .with_connection_wait(false)
-            .complete(
+async fn deferred_preview_keeps_main_recovery_and_summary_stays_bounded() {
+    use crate::ProviderCall;
+    for call in [
+        ProviderCall::Main { show_preview: true },
+        ProviderCall::Main {
+            show_preview: false,
+        },
+        ProviderCall::Summary,
+    ] {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut provider = FaultProvider::offline(3);
+        provider.preview = true;
+        let agent = AgentLoop::new(
+            provider,
+            golutra_agent_context::ContextBuilder::default(),
+            golutra_agent_tools::BasicToolExecutor::new(
+                golutra_agent_policy::WorkspacePolicy::new(workspace.path()).unwrap(),
+            ),
+        );
+        let (_handle, mut control) = crate::agent_execution_channel(1);
+        let mut events = Vec::new();
+        let result = agent
+            .complete_with_retry(
                 super::tests::request(),
-                &CancellationToken::new(),
-                &mut |_| {}
+                None,
+                &mut control,
+                &mut |event| events.push(event),
+                call,
             )
-            .await
-            .is_err()
-    );
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
+            .await;
+        let main = matches!(call, ProviderCall::Main { .. });
+        let preview = matches!(call, ProviderCall::Main { show_preview: true });
+        assert_eq!(result.is_ok(), main);
+        assert_eq!(
+            agent.provider.calls.load(Ordering::SeqCst),
+            if main { 4 } else { 3 }
+        );
+        assert_eq!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentLoopTraceEvent::ProviderStreamed { .. })),
+            preview
+        );
+        let mut waits = 0;
+        for event in events {
+            if let AgentLoopTraceEvent::ProviderRecovery { recovery, .. } = event
+                && recovery.phase == RecoveryPhase::Waiting
+            {
+                waits += 1;
+                assert_eq!(recovery.network, main);
+                assert_eq!(recovery.reset_stream, preview);
+            }
+        }
+        assert_eq!(waits, if main { 3 } else { 2 });
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -528,13 +598,53 @@ async fn serve_provider_reply(
     let mut request = vec![0; length];
     socket.read_exact(&mut request).await.unwrap();
     assert!(header.starts_with("POST /v1/chat/completions"));
-    socket.write_all(format!("HTTP/1.1 {status} Fixture\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+    let retry_header = if status == 429 {
+        "Retry-After: 120\r\n"
+    } else {
+        ""
+    };
+    socket.write_all(format!("HTTP/1.1 {status} Fixture\r\n{retry_header}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await.unwrap();
     // 分段写入包含中文的 UTF-8 流，接收端必须保持事件顺序。
     for chunk in body.as_bytes().chunks(7) {
         socket.write_all(chunk).await.unwrap();
         tokio::task::yield_now().await;
     }
     serde_json::from_slice(&request).unwrap()
+}
+
+#[tokio::test]
+async fn retry_after_http_429_and_sse_can_cancel_before_second_request() {
+    for (status, content_type, body) in [
+        (429, "application/json", r#"{"error":{"message":"busy"}}"#),
+        (
+            200,
+            "text/event-stream",
+            "data: {\"error\":{\"status\":429,\"headers\":{\"Retry-After\":\"120\"}}}\n\n",
+        ),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = http_provider(listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            serve_provider_reply(&listener, status, content_type, body).await;
+        });
+        let cancellation = CancellationToken::new();
+        let result = ProviderSession::new(&provider, None, ProviderSessionPolicy::default())
+            .with_deadline(Some(Instant::now() + Duration::from_secs(15)))
+            .complete(super::tests::request(), &cancellation, &mut |event| {
+                if let ProviderSessionEvent::Recovery(recovery) = event {
+                    assert_eq!(recovery.phase, RecoveryPhase::Waiting);
+                    assert_eq!(recovery.delay_ms, 120_000);
+                    assert_eq!(recovery.error_metadata.unwrap().http_status, Some(429));
+                    cancellation.cancel();
+                }
+            })
+            .await;
+        assert_eq!(
+            result.unwrap_err(),
+            ProviderSessionError::Provider(ProviderError::Cancelled)
+        );
+        server.await.unwrap();
+    }
 }
 
 #[tokio::test]
